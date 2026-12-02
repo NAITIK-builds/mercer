@@ -16,7 +16,7 @@ export interface SpeechRecognitionEventLike {
     length: number;
     [index: number]: {
       isFinal: boolean;
-      [altIndex: number]: { transcript: string };
+      [altIndex: number]: { transcript: string; confidence?: number };
     };
   };
 }
