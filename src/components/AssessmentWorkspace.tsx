@@ -658,6 +658,7 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
               currentQuestion.kind === 'repeat_sentence' ||
               currentQuestion.kind === 'open_speaking') && (
               <AudioRecorderPanel
+                key={currentQuestion.id}
                 question={currentQuestion}
                 mode={candidate.mode}
                 mediaStream={mediaStream}
@@ -665,7 +666,7 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
                 onSaveResponse={(resp) =>
                   setSpokenResponses((prev) => ({
                     ...prev,
-                    [currentQuestion.id]: resp,
+                    [resp.questionId]: resp,
                   }))
                 }
               />
