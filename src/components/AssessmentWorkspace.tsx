@@ -11,12 +11,12 @@ import {
   Flag,
   Grid,
   Headphones,
+  Loader2,
   Lock,
   PhoneCall,
   Play,
   RotateCcw,
   ShieldAlert,
-  Volume2,
 } from 'lucide-react';
 import { ASSESSMENT_SECTIONS } from '../data/assessmentData';
 import {
@@ -69,7 +69,9 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
   const [mcqResponses, setMcqResponses] = useState<Record<string, McqResponse>>({});
   const [visitedIds, setVisitedIds] = useState<Record<string, boolean>>({});
   const [clipPlayedCounts, setClipPlayedCounts] = useState<Record<string, number>>({});
+  const [loadingClipId, setLoadingClipId] = useState<string | null>(null);
   const [playingClipId, setPlayingClipId] = useState<string | null>(null);
+  const [isGeneratingReport, setIsGeneratingReport] = useState(false);
 
   // UI & Modals
   const [showSummaryModal, setShowSummaryModal] = useState(false);
@@ -106,7 +108,7 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
   useEffect(() => {
     if (!currentQuestion) return;
     if (currentQuestion.kind === 'listening_mcq') {
-      preloadPrompt(
+      void preloadPrompt(
         currentQuestion.clipText,
         pickVoiceForSpeaker(currentQuestion.clipSpeakerLabel),
         0.95
@@ -223,6 +225,8 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
   const submitFinalAssessment = () => {
     if (submittedRef.current) return;
     submittedRef.current = true;
+    setShowSummaryModal(false);
+    setIsGeneratingReport(true);
     if (cancelAudioRef.current) {
       cancelAudioRef.current();
     }
@@ -238,7 +242,9 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
       mcqResponses,
       proctoringEvents,
     });
-    onFinishAssessment(report);
+    window.setTimeout(() => {
+      onFinishAssessment(report);
+    }, 650);
   };
 
   const getSectionStats = (secId: SectionId) => {
@@ -333,14 +339,29 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     if (candidate.mode === 'exam' && count >= 1) return;
 
     if (cancelAudioRef.current) cancelAudioRef.current();
-    setPlayingClipId(clipId);
+    setLoadingClipId(clipId);
+    setPlayingClipId(null);
     setClipPlayedCounts((prev) => ({ ...prev, [clipId]: count + 1 }));
 
     cancelAudioRef.current = speakPrompt(clipText, {
       rate: 0.95,
       voice: pickVoiceForSpeaker(speakerLabel),
-      onEnd: () => setPlayingClipId(null),
-      onError: () => setPlayingClipId(null),
+      onLoading: () => {
+        setLoadingClipId(clipId);
+        setPlayingClipId(null);
+      },
+      onStart: () => {
+        setLoadingClipId(null);
+        setPlayingClipId(clipId);
+      },
+      onEnd: () => {
+        setLoadingClipId(null);
+        setPlayingClipId(null);
+      },
+      onError: () => {
+        setLoadingClipId(null);
+        setPlayingClipId(null);
+      },
     });
   };
 
@@ -698,8 +719,13 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
               <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
                 {(() => {
                   const playsUsed = clipPlayedCounts[currentQuestion.clipId] ?? 0;
+                  const isLoadingThis = loadingClipId === currentQuestion.clipId;
                   const isPlayingThis = playingClipId === currentQuestion.clipId;
-                  const lockedOut = candidate.mode === 'exam' && playsUsed >= 1 && !isPlayingThis;
+                  const lockedOut =
+                    candidate.mode === 'exam' &&
+                    playsUsed >= 1 &&
+                    !isPlayingThis &&
+                    !isLoadingThis;
 
                   return (
                     <div
@@ -744,8 +770,8 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
                       </div>
 
                       <button
-                        className={`btn ${isPlayingThis ? 'btn-amber' : 'btn-primary'}`}
-                        disabled={lockedOut || isPlayingThis}
+                        className={`btn ${isPlayingThis || isLoadingThis ? 'btn-amber' : 'btn-primary'}`}
+                        disabled={lockedOut || isPlayingThis || isLoadingThis}
                         onClick={() =>
                           handlePlayListeningClip(
                             currentQuestion.clipId,
@@ -754,9 +780,19 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
                           )
                         }
                       >
-                        {isPlayingThis ? (
+                        {isLoadingThis ? (
                           <>
-                            <Volume2 size={15} /> Playing Audio Clip...
+                            <Loader2 size={15} className="spin" /> Loading Clip...
+                          </>
+                        ) : isPlayingThis ? (
+                          <>
+                            <span className="eq-bars" aria-hidden="true">
+                              <span />
+                              <span />
+                              <span />
+                              <span />
+                            </span>
+                            Playing Audio Clip...
                           </>
                         ) : lockedOut ? (
                           <>
@@ -1169,6 +1205,22 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
               <button className="btn btn-primary" onClick={() => setShowInstructionsModal(false)}>
                 Return to Assessment
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Generating Report Loading Overlay */}
+      {isGeneratingReport && (
+        <div className="modal-backdrop">
+          <div className="modal-card fade-in" style={{ maxWidth: '420px', padding: '28px 24px', alignItems: 'center', textAlign: 'center', gap: '14px' }}>
+            <Loader2 size={36} className="spin" color="#1248a8" />
+            <div>
+              <h3 style={{ margin: '0 0 6px', fontSize: '17px', fontWeight: 700, color: '#0b1f44' }}>
+                Evaluating Communication Responses...
+              </h3>
+              <p style={{ margin: 0, fontSize: '13px', color: '#475569', lineHeight: 1.5 }}>
+                Computing Pronunciation Accuracy, Speaking Fluency (WPM & Fillers), CEFR Level, and GSE Score.
+              </p>
             </div>
           </div>
         </div>
