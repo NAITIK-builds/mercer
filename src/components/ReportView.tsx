@@ -457,11 +457,15 @@ export const ReportView: React.FC<ReportViewProps> = ({ report, onRestart }) => 
                       </div>
                     )}
 
-                    {resp?.transcript && (
+                    {resp?.transcript ? (
                       <div style={{ fontSize: '13px', color: '#475569', background: '#f8fafc', padding: '8px 10px', borderRadius: '6px', marginBottom: '8px' }}>
                         <strong>Your Transcript:</strong> “{resp.transcript}”
                       </div>
-                    )}
+                    ) : resp ? (
+                      <div style={{ fontSize: '12.5px', color: '#92400e', background: '#fffbeb', padding: '8px 10px', borderRadius: '6px', marginBottom: '8px', border: '1px solid #fde68a' }}>
+                        Audio was recorded, but Speech-to-Text captured 0 words (check microphone input gain or use Chrome/Edge).
+                      </div>
+                    ) : null}
 
                     {resp?.audioUrl && (
                       <audio controls src={resp.audioUrl} style={{ width: '100%', height: '32px' }} />
