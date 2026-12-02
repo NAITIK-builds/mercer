@@ -35,7 +35,7 @@ import {
   preloadPrompt,
   speakPrompt,
 } from '../utils/speechHelpers';
-import { AudioRecorderPanel } from './AudioRecorderPanel';
+import { AudioRecorderHandle, AudioRecorderPanel } from './AudioRecorderPanel';
 import { BrandHeader } from './BrandHeader';
 
 interface AssessmentWorkspaceProps {
@@ -82,8 +82,10 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
   const [proctoringEvents, setProctoringEvents] = useState<ProctoringEvent[]>([]);
   const [proctoringBanner, setProctoringBanner] = useState<string | null>(null);
   const [showPaletteMobile, setShowPaletteMobile] = useState(true);
+  const [isSavingNav, setIsSavingNav] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const recorderRef = useRef<AudioRecorderHandle | null>(null);
   const cancelAudioRef = useRef<(() => void) | null>(null);
   const startTimeRef = useRef<number>(Date.now());
   const submittedRef = useRef(false);
@@ -171,17 +173,18 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
   useEffect(() => {
     if (submittedRef.current) return;
     if (totalSecondsLeft === 0) {
-      submitFinalAssessment();
+      void submitFinalAssessment();
       return;
     }
     if (sectionSecondsLeft === 0) {
       if (activeSectionIdx < ASSESSMENT_SECTIONS.length - 1) {
         const nextIdx = activeSectionIdx + 1;
-        setActiveSectionIdx(nextIdx);
-        setQuestionIdxInSection(0);
-        setSectionSecondsLeft(ASSESSMENT_SECTIONS[nextIdx].durationSeconds);
+        void (async () => {
+          await flushPendingRecording();
+          switchToSection(nextIdx);
+        })();
       } else {
-        submitFinalAssessment();
+        void submitFinalAssessment();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -237,11 +240,12 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     };
   }, [candidate.mode]);
 
-  const submitFinalAssessment = () => {
+  const submitFinalAssessment = async () => {
     if (submittedRef.current) return;
     submittedRef.current = true;
     setShowSummaryModal(false);
     setIsGeneratingReport(true);
+    await flushPendingRecording();
     if (cancelAudioRef.current) {
       cancelAudioRef.current();
     }
@@ -283,8 +287,9 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     };
   };
 
-  const handleSectionSelect = (targetIdx: number) => {
-    if (targetIdx === activeSectionIdx) return;
+  const handleSectionSelect = async (targetIdx: number) => {
+    if (targetIdx === activeSectionIdx || isSavingNav) return;
+    await flushPendingRecording();
     if (candidate.mode === 'exam') {
       if (targetIdx < activeSectionIdx) {
         setProctoringBanner('Exam Mode: Backward navigation to completed sections is locked.');
@@ -385,7 +390,24 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     });
   };
 
-  const handleNext = () => {
+  const flushPendingRecording = async () => {
+    if (!recorderRef.current || isSavingNav) return;
+    setIsSavingNav(true);
+    try {
+      const flushed = await recorderRef.current.flushActiveRecording();
+      if (flushed) {
+        const nextSpoken = { ...spokenRef.current, [flushed.questionId]: flushed };
+        spokenRef.current = nextSpoken;
+        setSpokenResponses(nextSpoken);
+      }
+    } finally {
+      setIsSavingNav(false);
+    }
+  };
+
+  const handleNext = async () => {
+    if (isSavingNav) return;
+    await flushPendingRecording();
     if (questionIdxInSection < sectionQuestions.length - 1) {
       setQuestionIdxInSection((i) => i + 1);
     } else if (activeSectionIdx < ASSESSMENT_SECTIONS.length - 1) {
@@ -400,10 +422,22 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     }
   };
 
-  const handlePrev = () => {
-    if (questionIdxInSection > 0) {
-      setQuestionIdxInSection((i) => i - 1);
-    }
+  const handlePrev = async () => {
+    if (isSavingNav || questionIdxInSection === 0) return;
+    await flushPendingRecording();
+    setQuestionIdxInSection((i) => i - 1);
+  };
+
+  const handlePaletteJump = async (idx: number) => {
+    if (isSavingNav || idx === questionIdxInSection) return;
+    await flushPendingRecording();
+    setQuestionIdxInSection(idx);
+  };
+
+  const handleOpenFinishSummary = async () => {
+    if (isSavingNav) return;
+    await flushPendingRecording();
+    setShowSummaryModal(true);
   };
 
   const isQuestionAnswered = (qId: string) => {
@@ -458,7 +492,8 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
             <button
               className="btn btn-danger"
               style={{ padding: '7px 14px' }}
-              onClick={() => setShowSummaryModal(true)}
+              disabled={isSavingNav}
+              onClick={() => void handleOpenFinishSummary()}
             >
               Finish Test
             </button>
@@ -658,17 +693,17 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
               currentQuestion.kind === 'repeat_sentence' ||
               currentQuestion.kind === 'open_speaking') && (
               <AudioRecorderPanel
+                ref={recorderRef}
                 key={currentQuestion.id}
                 question={currentQuestion}
                 mode={candidate.mode}
                 mediaStream={mediaStream}
                 existingResponse={spokenResponses[currentQuestion.id]}
-                onSaveResponse={(resp) =>
-                  setSpokenResponses((prev) => ({
-                    ...prev,
-                    [resp.questionId]: resp,
-                  }))
-                }
+                onSaveResponse={(resp) => {
+                  const nextSpoken = { ...spokenRef.current, [resp.questionId]: resp };
+                  spokenRef.current = nextSpoken;
+                  setSpokenResponses(nextSpoken);
+                }}
               />
             )}
 
@@ -863,8 +898,8 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
               <button
                 className="btn btn-outline"
-                disabled={questionIdxInSection === 0}
-                onClick={handlePrev}
+                disabled={questionIdxInSection === 0 || isSavingNav}
+                onClick={() => void handlePrev()}
               >
                 <ChevronLeft size={16} /> Previous
               </button>
@@ -881,8 +916,16 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <button className="btn btn-primary" onClick={handleNext}>
-                {questionIdxInSection < sectionQuestions.length - 1 ? (
+              <button
+                className="btn btn-primary"
+                disabled={isSavingNav}
+                onClick={() => void handleNext()}
+              >
+                {isSavingNav ? (
+                  <>
+                    <Loader2 size={16} className="spin" /> Saving Recording...
+                  </>
+                ) : questionIdxInSection < sectionQuestions.length - 1 ? (
                   <>
                     Save & Next <ChevronRight size={16} />
                   </>
@@ -998,7 +1041,8 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
                     <button
                       key={q.id}
                       className={cls}
-                      onClick={() => setQuestionIdxInSection(idx)}
+                      disabled={isSavingNav}
+                      onClick={() => void handlePaletteJump(idx)}
                       title={`Question ${idx + 1}`}
                     >
                       {idx + 1}
