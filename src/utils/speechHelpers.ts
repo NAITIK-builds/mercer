@@ -27,26 +27,40 @@ export type NeuralVoiceId =
   | 'en-US-AriaNeural'
   | 'en-GB-SoniaNeural';
 
-export const NEURAL_VOICES: { id: NeuralVoiceId; label: string; description: string }[] = [
+export const NEURAL_VOICES: {
+  id: NeuralVoiceId;
+  label: string;
+  description: string;
+  fallbackLang: string;
+  fallbackPitch: number;
+}[] = [
   {
     id: 'en-IN-NeerjaNeural',
     label: 'Indian English — Neerja (Neural)',
     description: 'Crisp, natural Indian corporate voice (matches Cognizant campus tests)',
+    fallbackLang: 'en-IN',
+    fallbackPitch: 1.04,
   },
   {
     id: 'en-IN-PrabhatNeural',
     label: 'Indian English — Prabhat (Neural)',
     description: 'Clear, calm Indian English male presenter voice',
+    fallbackLang: 'en-IN',
+    fallbackPitch: 0.85,
   },
   {
     id: 'en-US-AriaNeural',
     label: 'US English — Aria (Neural)',
     description: 'Natural American English corporate narrator',
+    fallbackLang: 'en-US',
+    fallbackPitch: 1.02,
   },
   {
     id: 'en-GB-SoniaNeural',
     label: 'UK English — Sonia (Neural)',
     description: 'Clear British English voice for global client calls',
+    fallbackLang: 'en-GB',
+    fallbackPitch: 1.02,
   },
 ];
 
@@ -108,45 +122,78 @@ function getVoicesAsync(): Promise<SpeechSynthesisVoice[]> {
   });
 }
 
-export function pickPreferredEnglishVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+/**
+ * Selects the closest matching browser SpeechSynthesis voice for the chosen NeuralVoiceId,
+ * ensuring voice switching noticeably changes accent/gender even when offline or static-hosted.
+ */
+export function pickPreferredEnglishVoice(
+  voices: SpeechSynthesisVoice[],
+  targetVoiceId: NeuralVoiceId = getPreferredNeuralVoice()
+): SpeechSynthesisVoice | null {
   if (!voices.length) return null;
 
-  // Strongly prefer Edge Online (Natural) or Google high-quality voices over local SAPI5
-  const preferredPatterns = [
-    'Natural',
-    'Neerja Online',
-    'Aria Online',
-    'Jenny Online',
-    'Sonia Online',
-    'Google UK English Female',
-    'Google US English',
-    'Google English',
-    'Microsoft Neerja',
-    'Microsoft Aria',
-  ];
-  for (const pattern of preferredPatterns) {
+  const patternsByVoice: Record<NeuralVoiceId, string[]> = {
+    'en-IN-NeerjaNeural': ['Neerja Online', 'Neerja', 'Heera', 'Google हिन्दी', 'en-IN', 'India'],
+    'en-IN-PrabhatNeural': ['Prabhat Online', 'Prabhat', 'Ravi', 'Rishi', 'en-IN', 'David', 'Mark', 'Guy', 'Ryan'],
+    'en-US-AriaNeural': ['Aria Online', 'Jenny Online', 'Aria', 'Jenny', 'Google US English', 'Zira', 'Samantha'],
+    'en-GB-SoniaNeural': ['Sonia Online', 'Libby Online', 'Sonia', 'Libby', 'Google UK English Female', 'Hazel', 'Daniel'],
+  };
+
+  const langByVoice: Record<NeuralVoiceId, string> = {
+    'en-IN-NeerjaNeural': 'en-IN',
+    'en-IN-PrabhatNeural': 'en-IN',
+    'en-US-AriaNeural': 'en-US',
+    'en-GB-SoniaNeural': 'en-GB',
+  };
+
+  // 1. Try exact name/brand pattern matches first
+  for (const pattern of patternsByVoice[targetVoiceId]) {
     const found = voices.find(
-      (v) => v.name.includes(pattern) && v.lang.toLowerCase().startsWith('en')
+      (v) =>
+        (v.name.toLowerCase().includes(pattern.toLowerCase()) ||
+          v.lang.toLowerCase() === pattern.toLowerCase()) &&
+        v.lang.toLowerCase().startsWith('en')
     );
     if (found) return found;
   }
-  return (
-    voices.find((v) => v.lang.startsWith('en-IN')) ||
-    voices.find((v) => v.lang.startsWith('en-GB')) ||
-    voices.find((v) => v.lang.startsWith('en')) ||
-    voices[0]
-  );
+
+  // 2. Match exact locale (en-IN / en-US / en-GB)
+  const targetLang = langByVoice[targetVoiceId].toLowerCase();
+  const localeMatches = voices.filter((v) => v.lang.toLowerCase().startsWith(targetLang));
+  if (localeMatches.length > 0) {
+    if (targetVoiceId === 'en-IN-PrabhatNeural' && localeMatches.length > 1) {
+      return localeMatches[localeMatches.length - 1];
+    }
+    return localeMatches[0];
+  }
+
+  // 3. Generic English fallback (differentiate male vs female if possible)
+  const englishVoices = voices.filter((v) => v.lang.toLowerCase().startsWith('en'));
+  if (englishVoices.length > 0) {
+    if (targetVoiceId === 'en-IN-PrabhatNeural') {
+      return (
+        englishVoices.find((v) => /male|david|mark|daniel|george|ravi|prabhat/i.test(v.name)) ||
+        englishVoices[englishVoices.length - 1]
+      );
+    }
+    return englishVoices[0];
+  }
+
+  return voices[0];
 }
 
 // Client-side Blob URL cache so preloaded or replayed clips play instantaneously
 const audioBlobUrlCache = new Map<string, string>();
 const inflightRequests = new Map<string, Promise<string | null>>();
+let staticNoApiDetected = false;
 
 async function fetchNeuralAudioUrl(
   text: string,
   voice: NeuralVoiceId,
   rate = 0.96
 ): Promise<string | null> {
+  if (staticNoApiDetected) return null;
+
   const cacheKey = `${voice}::${rate}::${text}`;
   const cached = audioBlobUrlCache.get(cacheKey);
   if (cached) return cached;
@@ -161,7 +208,14 @@ async function fetchNeuralAudioUrl(
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text, voice, rate }),
       });
+      if (res.status === 404 || res.status === 405) {
+        staticNoApiDetected = true;
+        return null;
+      }
       if (!res.ok) return null;
+      const contentType = res.headers.get('Content-Type') || '';
+      if (!contentType.includes('audio')) return null;
+
       const blob = await res.blob();
       if (!blob || blob.size < 200) return null;
       const url = URL.createObjectURL(blob);
@@ -181,25 +235,27 @@ async function fetchNeuralAudioUrl(
 /**
  * Silently pre-warms neural audio in the background so playback starts instantly on click.
  */
-export function preloadPrompt(
+export async function preloadPrompt(
   text: string,
   voice?: NeuralVoiceId,
   rate = 0.96
-): void {
-  if (typeof window === 'undefined' || !text.trim()) return;
-  void fetchNeuralAudioUrl(text, voice ?? getPreferredNeuralVoice(), rate);
+): Promise<'neural' | 'browser'> {
+  if (typeof window === 'undefined' || !text.trim()) return 'browser';
+  const url = await fetchNeuralAudioUrl(text, voice ?? getPreferredNeuralVoice(), rate);
+  return url ? 'neural' : 'browser';
 }
 
 /**
- * Plays natural Neural TTS audio via /api/tts, with automatic fallback to
- * browser SpeechSynthesis (awaiting voiceschanged for Natural/Google voices).
+ * Plays natural Neural TTS audio via /api/tts, with voice-aware fallback to
+ * browser SpeechSynthesis when hosted purely statically.
  */
 export function speakPrompt(
   text: string,
   options?: {
     rate?: number;
     voice?: NeuralVoiceId;
-    onStart?: () => void;
+    onLoading?: () => void;
+    onStart?: (engine: 'neural' | 'browser') => void;
     onEnd?: () => void;
     onError?: () => void;
   }
@@ -216,6 +272,7 @@ export function speakPrompt(
   };
 
   const voiceId = options?.voice ?? getPreferredNeuralVoice();
+  const voiceMeta = NEURAL_VOICES.find((v) => v.id === voiceId) ?? NEURAL_VOICES[0];
   const rate = options?.rate ?? 0.96;
 
   const fallbackBrowserTts = async () => {
@@ -232,13 +289,17 @@ export function speakPrompt(
     if (cancelled) return;
 
     const utterance = new SpeechSynthesisUtterance(text);
-    const voice = pickPreferredEnglishVoice(voices);
-    if (voice) utterance.voice = voice;
-    utterance.lang = voice?.lang || 'en-IN';
+    const matchedVoice = pickPreferredEnglishVoice(voices, voiceId);
+    if (matchedVoice) {
+      utterance.voice = matchedVoice;
+      utterance.lang = matchedVoice.lang;
+    } else {
+      utterance.lang = voiceMeta.fallbackLang;
+    }
     utterance.rate = rate;
-    utterance.pitch = 1.0;
+    utterance.pitch = voiceMeta.fallbackPitch;
 
-    utterance.onstart = () => options?.onStart?.();
+    utterance.onstart = () => options?.onStart?.('browser');
     utterance.onend = safeEnd;
     utterance.onerror = () => {
       if (!finished) {
@@ -250,13 +311,14 @@ export function speakPrompt(
   };
 
   void (async () => {
+    options?.onLoading?.();
     const audioUrl = await fetchNeuralAudioUrl(text, voiceId, rate);
     if (cancelled) return;
 
     if (audioUrl) {
       const audio = new Audio(audioUrl);
       activeAudio = audio;
-      audio.onplay = () => options?.onStart?.();
+      audio.onplay = () => options?.onStart?.('neural');
       audio.onended = safeEnd;
       audio.onerror = () => {
         void fallbackBrowserTts();
