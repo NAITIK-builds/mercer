@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Loader2,
@@ -26,6 +26,10 @@ import {
   SpeechRecognitionLike,
 } from '../utils/speechHelpers';
 
+export interface AudioRecorderHandle {
+  flushActiveRecording: () => Promise<SpokenResponse | null>;
+}
+
 interface AudioRecorderPanelProps {
   question: ReadAloudQuestion | RepeatSentenceQuestion | OpenSpeakingQuestion;
   mode: AssessmentMode;
@@ -34,13 +38,16 @@ interface AudioRecorderPanelProps {
   onSaveResponse: (response: SpokenResponse) => void;
 }
 
-export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
+export const AudioRecorderPanel = React.forwardRef<
+  AudioRecorderHandle,
+  AudioRecorderPanelProps
+>(({
   question,
   mode,
   mediaStream,
   existingResponse,
   onSaveResponse,
-}) => {
+}, ref) => {
   const [phase, setPhase] = useState<
     'idle' | 'loading_prompt' | 'playing_prompt' | 'prep' | 'recording' | 'saving' | 'done'
   >(() => {
@@ -81,6 +88,19 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
   const cancelActiveSaveRef = useRef<(() => void) | null>(null);
   const audioStopResolverRef = useRef<((url?: string) => void) | null>(null);
   const speechEndResolverRef = useRef<(() => void) | null>(null);
+  const activeStopPromiseRef = useRef<Promise<SpokenResponse | null> | null>(null);
+
+  useImperativeHandle(ref, () => ({
+    flushActiveRecording: async () => {
+      if (activeStopPromiseRef.current) {
+        return activeStopPromiseRef.current;
+      }
+      if (isRecordingActiveRef.current) {
+        return stopRecording();
+      }
+      return null;
+    },
+  }));
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -344,8 +364,9 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
     launchSpeechRecognitionSession();
   };
 
-  const stopRecording = async () => {
-    if (!isRecordingActiveRef.current) return;
+  const stopRecording = (): Promise<SpokenResponse | null> => {
+    if (activeStopPromiseRef.current) return activeStopPromiseRef.current;
+    if (!isRecordingActiveRef.current) return Promise.resolve(null);
     isRecordingActiveRef.current = false;
     playCueTone('stop');
 
@@ -361,72 +382,79 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
       cancelled = true;
     };
 
-    // Wait for SpeechRecognition to flush its final words (max 400ms)
-    const speechFlushPromise = new Promise<void>((resolve) => {
-      if (!recognitionRef.current) {
-        resolve();
-        return;
-      }
-      const timeout = window.setTimeout(() => {
-        speechEndResolverRef.current = null;
-        resolve();
-      }, 400);
+    const runStop = async (): Promise<SpokenResponse | null> => {
+      // Wait for SpeechRecognition to flush its final words (max 400ms)
+      const speechFlushPromise = new Promise<void>((resolve) => {
+        if (!recognitionRef.current) {
+          resolve();
+          return;
+        }
+        const timeout = window.setTimeout(() => {
+          speechEndResolverRef.current = null;
+          resolve();
+        }, 400);
 
-      speechEndResolverRef.current = () => {
-        window.clearTimeout(timeout);
-        resolve();
-      };
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        window.clearTimeout(timeout);
-        speechEndResolverRef.current = null;
-        resolve();
-      }
-    });
+        speechEndResolverRef.current = () => {
+          window.clearTimeout(timeout);
+          resolve();
+        };
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          window.clearTimeout(timeout);
+          speechEndResolverRef.current = null;
+          resolve();
+        }
+      });
 
-    // Wait for MediaRecorder to emit final audio blob URL
-    const audioStopPromise = new Promise<string | undefined>((resolve) => {
-      const rec = mediaRecorderRef.current;
-      if (!rec || rec.state !== 'recording') {
-        resolve(undefined);
-        return;
-      }
-      const timeout = window.setTimeout(() => {
-        audioStopResolverRef.current = null;
-        resolve(undefined);
-      }, 1000);
+      // Wait for MediaRecorder to emit final audio blob URL
+      const audioStopPromise = new Promise<string | undefined>((resolve) => {
+        const rec = mediaRecorderRef.current;
+        if (!rec || rec.state !== 'recording') {
+          resolve(undefined);
+          return;
+        }
+        const timeout = window.setTimeout(() => {
+          audioStopResolverRef.current = null;
+          resolve(undefined);
+        }, 1000);
 
-      audioStopResolverRef.current = (url?: string) => {
-        window.clearTimeout(timeout);
-        resolve(url);
-      };
-      try {
-        rec.stop();
-      } catch {
-        window.clearTimeout(timeout);
-        audioStopResolverRef.current = null;
-        resolve(undefined);
-      }
-    });
+        audioStopResolverRef.current = (url?: string) => {
+          window.clearTimeout(timeout);
+          resolve(url);
+        };
+        try {
+          rec.stop();
+        } catch {
+          window.clearTimeout(timeout);
+          audioStopResolverRef.current = null;
+          resolve(undefined);
+        }
+      });
 
-    const [, audioUrl] = await Promise.all([speechFlushPromise, audioStopPromise]);
-    if (cancelled || unmountedRef.current) return;
+      const [, audioUrl] = await Promise.all([speechFlushPromise, audioStopPromise]);
+      activeStopPromiseRef.current = null;
+      if (cancelled || unmountedRef.current) return null;
 
-    const elapsed = Math.max(
-      1,
-      Math.round((Date.now() - recordStartTimeRef.current) / 1000)
-    );
-    const transcript = finalTranscriptRef.current.trim();
-    const scored = scoreSpokenResponse(
-      question,
-      transcript,
-      elapsed,
-      audioUrl,
-      audioPlayedCount
-    );
-    onSaveResponse(scored);
-    setPhase('done');
+      const elapsed = Math.max(
+        1,
+        Math.round((Date.now() - recordStartTimeRef.current) / 1000)
+      );
+      const transcript = finalTranscriptRef.current.trim();
+      const scored = scoreSpokenResponse(
+        question,
+        transcript,
+        elapsed,
+        audioUrl,
+        audioPlayedCount
+      );
+      onSaveResponse(scored);
+      setPhase('done');
+      return scored;
+    };
+
+    activeStopPromiseRef.current = runStop();
+    return activeStopPromiseRef.current;
   };
 
   const handleSaveManualFallback = () => {
@@ -779,4 +807,5 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
       </div>
     </div>
   );
-};
+});
+AudioRecorderPanel.displayName = 'AudioRecorderPanel';
