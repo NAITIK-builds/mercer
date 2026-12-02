@@ -7,6 +7,7 @@ import {
   Clock,
   FileText,
   History,
+  Loader2,
   Mic,
   MonitorCheck,
   Play,
@@ -55,7 +56,10 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
   const [micLevel, setMicLevel] = useState(0);
   const [micTested, setMicTested] = useState(false);
   const [speakerTested, setSpeakerTested] = useState(false);
-  const [isPlayingTestVoice, setIsPlayingTestVoice] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<'idle' | 'loading' | 'playing'>('idle');
+  const [voiceEngine, setVoiceEngine] = useState<'neural' | 'browser' | null>(null);
+  const [isPreparingDevices, setIsPreparingDevices] = useState(false);
+  const [isLaunching, setIsLaunching] = useState(false);
   const [selectedVoice, setSelectedVoice] = useState<NeuralVoiceId>(() =>
     getPreferredNeuralVoice()
   );
@@ -69,11 +73,13 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const animFrameRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const cancelVoiceTestRef = useRef<(() => void) | null>(null);
 
   const speechApiAvailable = Boolean(getSpeechRecognitionCtor());
 
   useEffect(() => {
     return () => {
+      if (cancelVoiceTestRef.current) cancelVoiceTestRef.current();
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
         audioCtxRef.current.close().catch(() => {});
@@ -89,6 +95,7 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
 
   const requestDevices = async () => {
     setMediaError(null);
+    setIsPreparingDevices(true);
     try {
       const media = await navigator.mediaDevices.getUserMedia({
         video: true,
@@ -136,6 +143,8 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
           'Could not access camera or microphone. Please allow microphone permission in your browser address bar, or proceed in Practice Mode with text fallback.'
         );
       }
+    } finally {
+      setIsPreparingDevices(false);
     }
   };
 
@@ -558,7 +567,12 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
                     border: cameraOk ? '2px solid #16a34a' : '2px solid #475569',
                   }}
                 >
-                  {cameraOk ? (
+                  {isPreparingDevices ? (
+                    <div style={{ color: '#cbd5e1', textAlign: 'center', padding: '16px', fontSize: '13px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+                      <Loader2 size={26} className="spin" color="#00b4d8" />
+                      <div>Initializing camera & microphone...</div>
+                    </div>
+                  ) : cameraOk ? (
                     <video
                       ref={videoRef}
                       autoPlay
@@ -646,11 +660,27 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
                 )}
 
                 <div style={{ border: '1px solid #dbe2ea', borderRadius: '8px', padding: '14px 16px' }}>
-                  <div style={{ fontWeight: 700, fontSize: '14px', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '7px' }}>
-                    <Volume2 size={16} color="#1248a8" /> 2. Speaker Output & AI Neural Voice Selection
+                  <div style={{ fontWeight: 700, fontSize: '14px', marginBottom: '6px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '7px' }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                      <Volume2 size={16} color="#1248a8" /> 2. Speaker Output & AI Neural Voice Selection
+                    </span>
+                    {voiceEngine && (
+                      <span
+                        style={{
+                          fontSize: '11px',
+                          fontWeight: 600,
+                          padding: '2px 8px',
+                          borderRadius: '999px',
+                          background: voiceEngine === 'neural' ? '#ecfdf5' : '#eff6ff',
+                          color: voiceEngine === 'neural' ? '#15803d' : '#1248a8',
+                        }}
+                      >
+                        {voiceEngine === 'neural' ? 'Neural Cloud Voice' : 'Browser Voice'}
+                      </span>
+                    )}
                   </div>
                   <p style={{ margin: '0 0 10px', fontSize: '12.5px', color: '#475569' }}>
-                    Choose a studio-grade Neural AI voice for Repeat Sentences & Listening prompts, then test your audio.
+                    Choose an AI voice for Repeat Sentences & Listening prompts, then click Test AI Voice.
                   </p>
                   <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
                     <select
@@ -659,12 +689,19 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
                       value={selectedVoice}
                       onChange={(e) => {
                         const v = e.target.value as NeuralVoiceId;
+                        if (cancelVoiceTestRef.current) {
+                          cancelVoiceTestRef.current();
+                          cancelVoiceTestRef.current = null;
+                        }
                         setSelectedVoice(v);
                         setPreferredNeuralVoice(v);
-                        preloadPrompt(
-                          'Welcome to the Cognizant Campus Hiring Communication Assessment. Your audio output is working clearly.',
-                          v
-                        );
+                        setVoiceStatus('loading');
+                        const sampleText =
+                          'Welcome to the Cognizant Campus Hiring Communication Assessment. Your audio output is working clearly.';
+                        void preloadPrompt(sampleText, v).then((eng) => {
+                          setVoiceEngine(eng);
+                          setVoiceStatus('idle');
+                        });
                       }}
                     >
                       {NEURAL_VOICES.map((v) => (
@@ -674,25 +711,56 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
                       ))}
                     </select>
                     <button
-                      className="btn btn-outline"
-                      disabled={isPlayingTestVoice}
+                      className={`btn ${voiceStatus === 'playing' ? 'btn-amber' : 'btn-outline'}`}
+                      disabled={voiceStatus === 'loading'}
                       onClick={() => {
-                        setIsPlayingTestVoice(true);
-                        speakPrompt(
+                        if (cancelVoiceTestRef.current) {
+                          cancelVoiceTestRef.current();
+                          cancelVoiceTestRef.current = null;
+                          if (voiceStatus === 'playing') {
+                            setVoiceStatus('idle');
+                            return;
+                          }
+                        }
+                        setVoiceStatus('loading');
+                        cancelVoiceTestRef.current = speakPrompt(
                           'Welcome to the Cognizant Campus Hiring Communication Assessment. Your audio output is working clearly.',
                           {
                             voice: selectedVoice,
+                            onLoading: () => setVoiceStatus('loading'),
+                            onStart: (eng) => {
+                              setVoiceEngine(eng);
+                              setVoiceStatus('playing');
+                            },
                             onEnd: () => {
-                              setIsPlayingTestVoice(false);
+                              setVoiceStatus('idle');
                               setSpeakerTested(true);
                             },
-                            onError: () => setIsPlayingTestVoice(false),
+                            onError: () => setVoiceStatus('idle'),
                           }
                         );
                         setSpeakerTested(true);
                       }}
                     >
-                      <Play size={14} /> {isPlayingTestVoice ? 'Speaking...' : 'Test AI Voice'}
+                      {voiceStatus === 'loading' ? (
+                        <>
+                          <Loader2 size={14} className="spin" /> Loading Voice...
+                        </>
+                      ) : voiceStatus === 'playing' ? (
+                        <>
+                          <span className="eq-bars" aria-hidden="true">
+                            <span />
+                            <span />
+                            <span />
+                            <span />
+                          </span>
+                          Stop Voice
+                        </>
+                      ) : (
+                        <>
+                          <Play size={14} /> Test AI Voice
+                        </>
+                      )}
                     </button>
                   </div>
                 </div>
@@ -793,10 +861,22 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
                   <button
                     className="btn btn-success"
                     style={{ padding: '11px 22px', fontSize: '14.5px' }}
-                    onClick={handleLaunch}
+                    disabled={isLaunching}
+                    onClick={() => {
+                      setIsLaunching(true);
+                      window.setTimeout(() => handleLaunch(), 420);
+                    }}
                   >
-                    <span>Start Test</span>
-                    <ChevronRight size={17} />
+                    {isLaunching ? (
+                      <>
+                        <Loader2 size={17} className="spin" /> Preparing Shuffled Test...
+                      </>
+                    ) : (
+                      <>
+                        <span>Start Test</span>
+                        <ChevronRight size={17} />
+                      </>
+                    )}
                   </button>
                 </div>
               </div>
