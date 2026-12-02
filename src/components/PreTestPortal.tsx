@@ -17,7 +17,17 @@ import {
 } from 'lucide-react';
 import { ASSESSMENT_SECTIONS, POOL_TOTALS, SESSION_COUNTS } from '../data/assessmentData';
 import { AssessmentMode, AssessmentReport, CandidateProfile } from '../types/assessment';
-import { formatMmSs, getSpeechRecognitionCtor, speakPrompt, SpeechRecognitionLike } from '../utils/speechHelpers';
+import {
+  formatMmSs,
+  getPreferredNeuralVoice,
+  getSpeechRecognitionCtor,
+  NEURAL_VOICES,
+  NeuralVoiceId,
+  preloadPrompt,
+  setPreferredNeuralVoice,
+  speakPrompt,
+  SpeechRecognitionLike,
+} from '../utils/speechHelpers';
 import { BrandHeader } from './BrandHeader';
 
 interface PreTestPortalProps {
@@ -45,6 +55,10 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
   const [micLevel, setMicLevel] = useState(0);
   const [micTested, setMicTested] = useState(false);
   const [speakerTested, setSpeakerTested] = useState(false);
+  const [isPlayingTestVoice, setIsPlayingTestVoice] = useState(false);
+  const [selectedVoice, setSelectedVoice] = useState<NeuralVoiceId>(() =>
+    getPreferredNeuralVoice()
+  );
   const [isTestingMic, setIsTestingMic] = useState(false);
   const [samplePlaybackUrl, setSamplePlaybackUrl] = useState<string | null>(null);
   const [sampleTranscript, setSampleTranscript] = useState('');
@@ -633,22 +647,54 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
 
                 <div style={{ border: '1px solid #dbe2ea', borderRadius: '8px', padding: '14px 16px' }}>
                   <div style={{ fontWeight: 700, fontSize: '14px', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '7px' }}>
-                    <Volume2 size={16} color="#1248a8" /> 2. Speaker Output Test (For Listening & Repeat Sections)
+                    <Volume2 size={16} color="#1248a8" /> 2. Speaker Output & AI Neural Voice Selection
                   </div>
-                  <p style={{ margin: '0 0 10px', fontSize: '12.5px', color: '#4e5d73' }}>
-                    Click below to hear a sample voice prompt and verify your headphones/speakers are clear.
+                  <p style={{ margin: '0 0 10px', fontSize: '12.5px', color: '#475569' }}>
+                    Choose a studio-grade Neural AI voice for Repeat Sentences & Listening prompts, then test your audio.
                   </p>
-                  <button
-                    className="btn btn-outline"
-                    onClick={() => {
-                      speakPrompt('Welcome to the Cognizant Campus Hiring Communication Assessment. Your audio output is working clearly.', {
-                        onEnd: () => setSpeakerTested(true),
-                      });
-                      setSpeakerTested(true);
-                    }}
-                  >
-                    <Play size={14} /> Test Speaker Audio
-                  </button>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                    <select
+                      className="mettl-input"
+                      style={{ marginTop: 0, flex: 1, minWidth: '210px' }}
+                      value={selectedVoice}
+                      onChange={(e) => {
+                        const v = e.target.value as NeuralVoiceId;
+                        setSelectedVoice(v);
+                        setPreferredNeuralVoice(v);
+                        preloadPrompt(
+                          'Welcome to the Cognizant Campus Hiring Communication Assessment. Your audio output is working clearly.',
+                          v
+                        );
+                      }}
+                    >
+                      {NEURAL_VOICES.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="btn btn-outline"
+                      disabled={isPlayingTestVoice}
+                      onClick={() => {
+                        setIsPlayingTestVoice(true);
+                        speakPrompt(
+                          'Welcome to the Cognizant Campus Hiring Communication Assessment. Your audio output is working clearly.',
+                          {
+                            voice: selectedVoice,
+                            onEnd: () => {
+                              setIsPlayingTestVoice(false);
+                              setSpeakerTested(true);
+                            },
+                            onError: () => setIsPlayingTestVoice(false),
+                          }
+                        );
+                        setSpeakerTested(true);
+                      }}
+                    >
+                      <Play size={14} /> {isPlayingTestVoice ? 'Speaking...' : 'Test AI Voice'}
+                    </button>
+                  </div>
                 </div>
 
                 <div style={{ border: '1px solid #dbe2ea', borderRadius: '8px', padding: '14px 16px' }}>
