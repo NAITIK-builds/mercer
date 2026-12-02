@@ -1,0 +1,552 @@
+import { ASSESSMENT_SECTIONS } from '../data/assessmentData';
+import {
+  AssessmentQuestion,
+  AssessmentReport,
+  CandidateProfile,
+  GrammarMcqQuestion,
+  ListeningMcqQuestion,
+  McqResponse,
+  OpenSpeakingQuestion,
+  ProctoringEvent,
+  ReadAloudQuestion,
+  RepeatSentenceQuestion,
+  SectionReport,
+  SpokenResponse,
+  WordMatchResult,
+} from '../types/assessment';
+
+const FILLER_WORDS = [
+  'um',
+  'uh',
+  'er',
+  'ah',
+  'hmm',
+  'like',
+  'basically',
+  'actually',
+  'literally',
+];
+
+function normalizeWord(w: string): string {
+  return w
+    .toLowerCase()
+    .replace(/[’']/g, '')
+    .replace(/[^a-z0-9]/g, '');
+}
+
+export function tokenizeText(text: string): string[] {
+  return text
+    .trim()
+    .split(/\s+/)
+    .map(normalizeWord)
+    .filter(Boolean);
+}
+
+export function countFillers(transcript: string): number {
+  const lower = transcript.toLowerCase();
+  let count = 0;
+  for (const filler of FILLER_WORDS) {
+    const regex = new RegExp(`\\b${filler}\\b`, 'gi');
+    const matches = lower.match(regex);
+    if (matches) count += matches.length;
+  }
+  const youKnowMatches = lower.match(/\byou know\b/gi);
+  if (youKnowMatches) count += youKnowMatches.length;
+  return count;
+}
+
+/**
+ * Computes longest-common-subsequence word alignment between expected prompt words
+ * and the candidate's spoken transcript so the report can highlight exact missed words.
+ */
+export function evaluateWordMatch(
+  expectedText: string,
+  spokenTranscript: string
+): { matchedWords: WordMatchResult[]; accuracyPercent: number } {
+  const rawExpected = expectedText.trim().split(/\s+/).filter(Boolean);
+  const expectedNorm = rawExpected.map(normalizeWord);
+  const spokenNorm = tokenizeText(spokenTranscript);
+
+  if (expectedNorm.length === 0) {
+    return { matchedWords: [], accuracyPercent: 0 };
+  }
+  if (spokenNorm.length === 0) {
+    return {
+      matchedWords: rawExpected.map((w) => ({ word: w, matched: false })),
+      accuracyPercent: 0,
+    };
+  }
+
+  // Build LCS table
+  const m = expectedNorm.length;
+  const n = spokenNorm.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () =>
+    Array(n + 1).fill(0)
+  );
+
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      if (expectedNorm[i - 1] === spokenNorm[j - 1]) {
+        dp[i][j] = dp[i - 1][j - 1] + 1;
+      } else {
+        dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
+      }
+    }
+  }
+
+  const matchedFlags = new Array<boolean>(m).fill(false);
+  let i = m;
+  let j = n;
+  while (i > 0 && j > 0) {
+    if (expectedNorm[i - 1] === spokenNorm[j - 1]) {
+      matchedFlags[i - 1] = true;
+      i--;
+      j--;
+    } else if (dp[i - 1][j] >= dp[i][j - 1]) {
+      i--;
+    } else {
+      j--;
+    }
+  }
+
+  const matchedCount = matchedFlags.filter(Boolean).length;
+  const accuracyPercent = Math.round((matchedCount / m) * 100);
+
+  return {
+    matchedWords: rawExpected.map((word, idx) => ({
+      word,
+      matched: matchedFlags[idx],
+    })),
+    accuracyPercent,
+  };
+}
+
+/**
+ * Scores a single spoken response based on its question type.
+ */
+export function scoreSpokenResponse(
+  question: AssessmentQuestion,
+  transcript: string,
+  durationSeconds: number,
+  audioUrl?: string,
+  audioPlayedCount?: number
+): SpokenResponse {
+  const words = tokenizeText(transcript);
+  const wordCount = words.length;
+  const safeDuration = Math.max(durationSeconds, 1);
+  const wpm = Math.round((wordCount / safeDuration) * 60);
+  const fillerCount = countFillers(transcript);
+
+  // Ideal conversational/read pace: 110–155 WPM
+  let paceScore = 0;
+  if (wordCount === 0) {
+    paceScore = 0;
+  } else if (wpm >= 105 && wpm <= 165) {
+    paceScore = 100;
+  } else if (wpm >= 80 && wpm < 105) {
+    paceScore = 78;
+  } else if (wpm > 165 && wpm <= 195) {
+    paceScore = 82;
+  } else {
+    paceScore = 58;
+  }
+
+  const fillerPenalty = Math.min(fillerCount * 7, 35);
+
+  if (question.kind === 'read_aloud') {
+    const q = question as ReadAloudQuestion;
+    const { matchedWords, accuracyPercent } = evaluateWordMatch(
+      q.promptText,
+      transcript
+    );
+    // If browser speech recognition wasn't active but candidate recorded audio, avoid 0 if audioUrl exists?
+    // Keep objective transcript scoring, and note mic capture status in UI.
+    const fluencyScore = Math.max(
+      0,
+      Math.min(100, Math.round(accuracyPercent * 0.65 + paceScore * 0.35 - fillerPenalty))
+    );
+    return {
+      questionId: question.id,
+      transcript,
+      durationSeconds,
+      audioUrl,
+      recordedAt: Date.now(),
+      wordCount,
+      wpm,
+      fillerCount,
+      matchedWords,
+      pronunciationAccuracy: accuracyPercent,
+      fluencyScore,
+      audioPlayedCount,
+    };
+  }
+
+  if (question.kind === 'repeat_sentence') {
+    const q = question as RepeatSentenceQuestion;
+    const { matchedWords, accuracyPercent } = evaluateWordMatch(
+      q.audioText,
+      transcript
+    );
+    const fluencyScore = Math.max(
+      0,
+      Math.min(100, Math.round(accuracyPercent * 0.7 + paceScore * 0.3 - fillerPenalty))
+    );
+    return {
+      questionId: question.id,
+      transcript,
+      durationSeconds,
+      audioUrl,
+      recordedAt: Date.now(),
+      wordCount,
+      wpm,
+      fillerCount,
+      matchedWords,
+      pronunciationAccuracy: accuracyPercent,
+      fluencyScore,
+      audioPlayedCount,
+    };
+  }
+
+  // Open speaking
+  const q = question as OpenSpeakingQuestion;
+  const lowerWords = new Set(words);
+  const keywordHits = q.expectedKeywords.filter((k) =>
+    lowerWords.has(k.toLowerCase())
+  ).length;
+  const keywordScore = Math.min(100, Math.round((keywordHits / 3) * 100));
+  const lengthScore =
+    wordCount >= 45 ? 100 : wordCount >= 25 ? 80 : wordCount >= 12 ? 55 : wordCount > 0 ? 30 : 0;
+
+  const contentScore = Math.round(lengthScore * 0.7 + keywordScore * 0.3);
+  const fluencyScore = Math.max(
+    0,
+    Math.min(100, Math.round(paceScore * 0.45 + lengthScore * 0.4 + keywordScore * 0.15 - fillerPenalty))
+  );
+
+  return {
+    questionId: question.id,
+    transcript,
+    durationSeconds,
+    audioUrl,
+    recordedAt: Date.now(),
+    wordCount,
+    wpm,
+    fillerCount,
+    pronunciationAccuracy: wordCount > 0 ? Math.max(60, Math.min(96, 84 - fillerPenalty / 2)) : 0,
+    fluencyScore,
+    contentScore,
+    audioPlayedCount,
+  };
+}
+
+function getStatusLabel(
+  score: number
+): 'Excellent' | 'Proficient' | 'Borderline' | 'Needs Improvement' {
+  if (score >= 82) return 'Excellent';
+  if (score >= 65) return 'Proficient';
+  if (score >= 50) return 'Borderline';
+  return 'Needs Improvement';
+}
+
+function mapScoreToCefrAndGse(overallScore: number): {
+  cefrLevel: 'A2' | 'B1' | 'B1+' | 'B2' | 'C1' | 'C2';
+  gseScore: number;
+} {
+  // GSE runs 10-90; Cognizant GenC target ~55-58 (B1/B1+), Elevate ~65+ (B2)
+  const gseScore = Math.max(25, Math.min(88, Math.round(32 + overallScore * 0.54)));
+  let cefrLevel: 'A2' | 'B1' | 'B1+' | 'B2' | 'C1' | 'C2' = 'A2';
+  if (gseScore >= 85) cefrLevel = 'C2';
+  else if (gseScore >= 76) cefrLevel = 'C1';
+  else if (gseScore >= 59) cefrLevel = 'B2';
+  else if (gseScore >= 51) cefrLevel = 'B1+';
+  else if (gseScore >= 43) cefrLevel = 'B1';
+  return { cefrLevel, gseScore };
+}
+
+export function generateAssessmentReport(params: {
+  candidate: CandidateProfile;
+  questions: AssessmentQuestion[];
+  durationUsedSeconds: number;
+  spokenResponses: Record<string, SpokenResponse>;
+  mcqResponses: Record<string, McqResponse>;
+  proctoringEvents: ProctoringEvent[];
+}): AssessmentReport {
+  const {
+    candidate,
+    questions,
+    durationUsedSeconds,
+    spokenResponses,
+    mcqResponses,
+    proctoringEvents,
+  } = params;
+
+  // 1. Pronunciation Section
+  const proQuestions = questions.filter(
+    (q): q is ReadAloudQuestion => q.sectionId === 'pronunciation'
+  );
+  const proResponses = proQuestions.map((q) => spokenResponses[q.id]).filter(Boolean);
+  const proAttempted = proResponses.length;
+  const proAvgAcc =
+    proQuestions.length > 0
+      ? Math.round(
+          proQuestions.reduce(
+            (sum, q) => sum + (spokenResponses[q.id]?.pronunciationAccuracy ?? 0),
+            0
+          ) / proQuestions.length
+        )
+      : 0;
+  const proPassed = proResponses.filter((r) => (r.pronunciationAccuracy ?? 0) >= 65).length;
+
+  const proReport: SectionReport = {
+    sectionId: 'pronunciation',
+    sectionName: ASSESSMENT_SECTIONS[0].shortName,
+    scorePercent: proAvgAcc,
+    attempted: proAttempted,
+    total: proQuestions.length,
+    correctOrPassed: proPassed,
+    statusLabel: getStatusLabel(proAvgAcc),
+    metrics: {
+      'Word Match Accuracy': `${proAvgAcc}%`,
+      'Sentences Cleared (≥65%)': `${proPassed} / ${proQuestions.length}`,
+      'Avg Pace': `${
+        proAttempted > 0
+          ? Math.round(proResponses.reduce((s, r) => s + r.wpm, 0) / proAttempted)
+          : 0
+      } WPM`,
+    },
+    feedback: [
+      proAvgAcc >= 75
+        ? 'Clear articulation on multi-syllable corporate terms and consonant endings.'
+        : 'Practice reading multi-syllable words slowly and hitting -ed / -s endings distinctly.',
+      proAttempted < proQuestions.length
+        ? `You attempted ${proAttempted} of ${proQuestions.length} sentences. In the actual test, complete all items before the timer runs out.`
+        : 'All read-aloud items completed within time.',
+    ],
+  };
+
+  // 2. Speaking / Fluency Section
+  const spkQuestions = questions.filter(
+    (q) => q.sectionId === 'speaking'
+  );
+  const spkResponses = spkQuestions.map((q) => spokenResponses[q.id]).filter(Boolean);
+  const spkAttempted = spkResponses.length;
+  const spkAvgFluency =
+    spkQuestions.length > 0
+      ? Math.round(
+          spkQuestions.reduce(
+            (sum, q) => sum + (spokenResponses[q.id]?.fluencyScore ?? 0),
+            0
+          ) / spkQuestions.length
+        )
+      : 0;
+  const spkPassed = spkResponses.filter((r) => (r.fluencyScore ?? 0) >= 65).length;
+  const spkFillers = spkResponses.reduce((s, r) => s + r.fillerCount, 0);
+  const spkAvgWpm =
+    spkAttempted > 0
+      ? Math.round(spkResponses.reduce((s, r) => s + r.wpm, 0) / spkAttempted)
+      : 0;
+
+  const spkReport: SectionReport = {
+    sectionId: 'speaking',
+    sectionName: ASSESSMENT_SECTIONS[1].shortName,
+    scorePercent: spkAvgFluency,
+    attempted: spkAttempted,
+    total: spkQuestions.length,
+    correctOrPassed: spkPassed,
+    statusLabel: getStatusLabel(spkAvgFluency),
+    metrics: {
+      'Fluency Score': `${spkAvgFluency}%`,
+      'Average Pace': `${spkAvgWpm} WPM`,
+      'Filler Words Detected': spkFillers,
+    },
+    feedback: [
+      spkAvgWpm >= 105 && spkAvgWpm <= 165
+        ? `Strong conversational pace (${spkAvgWpm} WPM), right in Mercer SpeechX's sweet spot.`
+        : spkAvgWpm === 0
+          ? 'No speech transcript captured — verify your browser mic permissions before tomorrow.'
+          : spkAvgWpm < 105
+            ? `Your pace (${spkAvgWpm} WPM) was slightly slow; aim for 115–145 WPM with fewer pauses.`
+            : `Your pace (${spkAvgWpm} WPM) was fast; slow down slightly for clearer phoneme recognition.`,
+      spkFillers > 3
+        ? `Detected ${spkFillers} filler words ("um", "like", "basically"). Replace fillers with brief silent pauses.`
+        : 'Minimal filler words — smooth, confident delivery.',
+    ],
+  };
+
+  // 3. Grammar Section
+  const grmQuestions = questions.filter(
+    (q): q is GrammarMcqQuestion => q.sectionId === 'grammar'
+  );
+  const grmAttempted = grmQuestions.filter(
+    (q) => mcqResponses[q.id]?.selectedIndex !== null && mcqResponses[q.id]?.selectedIndex !== undefined
+  ).length;
+  const grmCorrect = grmQuestions.filter(
+    (q) => mcqResponses[q.id]?.selectedIndex === q.correctIndex
+  ).length;
+  const grmScore = Math.round((grmCorrect / grmQuestions.length) * 100);
+
+  const grmReport: SectionReport = {
+    sectionId: 'grammar',
+    sectionName: ASSESSMENT_SECTIONS[2].shortName,
+    scorePercent: grmScore,
+    attempted: grmAttempted,
+    total: grmQuestions.length,
+    correctOrPassed: grmCorrect,
+    statusLabel: getStatusLabel(grmScore),
+    metrics: {
+      'Accuracy': `${grmScore}%`,
+      'Correct Answers': `${grmCorrect} / ${grmQuestions.length}`,
+      'Unattempted': grmQuestions.length - grmAttempted,
+    },
+    feedback: [
+      grmScore >= 75
+        ? 'Solid command over subject-verb agreement, tenses, and para-jumbles.'
+        : 'Review the explanations below for Subject-Verb Agreement, Conditionals, and Prepositions.',
+      grmAttempted < grmQuestions.length
+        ? 'Remember there is no negative marking on standard Cognizant Grammar MCQs — attempt every question!'
+        : 'Great completion rate — all grammar items answered.',
+    ],
+  };
+
+  // 4. Listening Comprehension Section
+  const lstQuestions = questions.filter(
+    (q): q is ListeningMcqQuestion => q.sectionId === 'listening'
+  );
+  const lstAttempted = lstQuestions.filter(
+    (q) => mcqResponses[q.id]?.selectedIndex !== null && mcqResponses[q.id]?.selectedIndex !== undefined
+  ).length;
+  const lstCorrect = lstQuestions.filter(
+    (q) => mcqResponses[q.id]?.selectedIndex === q.correctIndex
+  ).length;
+  const lstScore = Math.round((lstCorrect / lstQuestions.length) * 100);
+
+  const lstReport: SectionReport = {
+    sectionId: 'listening',
+    sectionName: ASSESSMENT_SECTIONS[3].shortName,
+    scorePercent: lstScore,
+    attempted: lstAttempted,
+    total: lstQuestions.length,
+    correctOrPassed: lstCorrect,
+    statusLabel: getStatusLabel(lstScore),
+    metrics: {
+      'Accuracy': `${lstScore}%`,
+      'Correct Answers': `${lstCorrect} / ${lstQuestions.length}`,
+      'Unattempted': lstQuestions.length - lstAttempted,
+    },
+    feedback: [
+      lstScore >= 70
+        ? 'Strong active listening and detail retention on single-play audio clips.'
+        : 'Preview the questions on screen BEFORE clicking Play Audio so you know which numbers/facts to catch.',
+    ],
+  };
+
+  // Overall weighted score (Mercer Mettl Communication weights spoken heavily ~55%, written/listening ~45%)
+  const overallScore = Math.round(
+    proAvgAcc * 0.25 + spkAvgFluency * 0.30 + grmScore * 0.22 + lstScore * 0.23
+  );
+  const { cefrLevel, gseScore } = mapScoreToCefrAndGse(overallScore);
+
+  const allSpoken = [...proResponses, ...spkResponses];
+  const totalWordsSpoken = allSpoken.reduce((s, r) => s + r.wordCount, 0);
+  const totalFillerWords = allSpoken.reduce((s, r) => s + r.fillerCount, 0);
+  const avgWpm =
+    allSpoken.length > 0
+      ? Math.round(allSpoken.reduce((s, r) => s + r.wpm, 0) / allSpoken.length)
+      : 0;
+
+  let verdict: AssessmentReport['cognizantVerdict'];
+  if (gseScore >= 65) {
+    verdict = {
+      status: 'Strong Pass (GenC Next / Elevate Ready)',
+      passedBenchmark: true,
+      summary:
+        'Your performance exceeds Cognizant’s upper benchmark (~65+ GSE / B2+). Maintain this clarity and calm pacing tomorrow.',
+    };
+  } else if (gseScore >= 55) {
+    verdict = {
+      status: 'Pass (Analyst Trainee / GenC Ready)',
+      passedBenchmark: true,
+      summary:
+        'You meet the expected Cognizant Analyst Trainee communication benchmark (~55–58+ GSE / B1+). Focus on polishing weak sections below.',
+    };
+  } else if (gseScore >= 46) {
+    verdict = {
+      status: 'Borderline (Polish Required)',
+      passedBenchmark: false,
+      summary:
+        'You are close to the cutoff. Do one more focused practice session tonight on speaking fluency and single-play listening.',
+    };
+  } else {
+    verdict = {
+      status: 'Needs Focused Practice',
+      passedBenchmark: false,
+      summary:
+        'Check your microphone setup and practice speaking complete, clear sentences without skipping items.',
+    };
+  }
+
+  const actionPlan: string[] = [];
+  if (proAvgAcc < 70) {
+    actionPlan.push(
+      'Pronunciation: Speak 10% slower and deliberately sound out final consonants (-ed, -s, -t) on Read Aloud sentences.'
+    );
+  }
+  if (spkAvgFluency < 70) {
+    actionPlan.push(
+      'Speaking/Fluency: In Repeat Sentences, mentally chunk the sentence into 2–3 phrases. For Open Prompts, use the PREP framework (Point → Reason → Example → Point).'
+    );
+  }
+  if (grmScore < 75) {
+    actionPlan.push(
+      'Grammar: Revise Subject-Verb Agreement (Neither/Nor, Each of), Third Conditionals, and Preposition collocations before tomorrow.'
+    );
+  }
+  if (lstScore < 75) {
+    actionPlan.push(
+      'Listening: Since clips play only ONCE on Mettl, read all MCQ choices for that clip first so your brain filters for the exact numbers, names, and actions.'
+    );
+  }
+  if (proctoringEvents.length > 0) {
+    actionPlan.push(
+      `Proctoring Alert: You triggered ${proctoringEvents.length} compliance warning(s). Tomorrow in MSB, DO NOT switch tabs, press F5/Refresh, or move out of the webcam frame.`
+    );
+  }
+  if (actionPlan.length === 0) {
+    actionPlan.push(
+      'All four pillars are strong! Tonight, verify your Mercer Secure Browser (MSB) installation, wired/USB headset mic, and plain well-lit webcam backdrop.'
+    );
+  }
+
+  return {
+    id: `rpt-${Date.now()}`,
+    completedAt: Date.now(),
+    candidate,
+    durationUsedSeconds,
+    overallScore,
+    cefrLevel,
+    gseScore,
+    cognizantVerdict: verdict,
+    sections: [proReport, spkReport, grmReport, lstReport],
+    speakingAnalytics: {
+      avgWpm,
+      totalWordsSpoken,
+      totalFillerWords,
+      avgPronunciationAccuracy: proAvgAcc,
+      avgFluencyScore: spkAvgFluency,
+    },
+    proctoringSummary: {
+      warningsCount: proctoringEvents.length,
+      events: proctoringEvents,
+      complianceStatus:
+        proctoringEvents.length === 0
+          ? 'Clean Session'
+          : proctoringEvents.length <= 2
+            ? 'Minor Warnings'
+            : 'Flagged',
+    },
+    actionPlan,
+    questions,
+    spokenResponses,
+    mcqResponses,
+  };
+}
