@@ -59,16 +59,21 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
+  const accumulatedTranscriptRef = useRef<string>('');
   const finalTranscriptRef = useRef<string>('');
   const recordStartTimeRef = useRef<number>(0);
   const cancelTtsRef = useRef<(() => void) | null>(null);
   const animFrameRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const abortedRef = useRef<boolean>(false);
+  const isRecordingActiveRef = useRef<boolean>(false);
+  const promptStartedRef = useRef<boolean>(false);
 
   // Reset state whenever question changes
   useEffect(() => {
     cleanupActiveCapture();
+    abortedRef.current = false;
     if (question.kind === 'repeat_sentence') {
       void preloadPrompt(question.audioText, undefined, 0.94);
     }
@@ -87,6 +92,7 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
     setLiveTranscript(existingResponse?.transcript ?? '');
     setManualTextFallback('');
     setRecordElapsed(0);
+    accumulatedTranscriptRef.current = '';
     finalTranscriptRef.current = existingResponse?.transcript ?? '';
 
     return () => {
@@ -96,6 +102,8 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
   }, [question.id]);
 
   const cleanupActiveCapture = () => {
+    abortedRef.current = true;
+    isRecordingActiveRef.current = false;
     if (cancelTtsRef.current) {
       cancelTtsRef.current();
       cancelTtsRef.current = null;
@@ -106,6 +114,7 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
     }
     if (recognitionRef.current) {
       try {
+        recognitionRef.current.onend = null;
         recognitionRef.current.abort();
       } catch {
         // ignore
@@ -129,31 +138,30 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
     }
   };
 
-  // Timer tick for prep and recording phases
+  // Pure timer tick for prep and recording phases (React StrictMode safe)
   useEffect(() => {
     if (phase !== 'prep' && phase !== 'recording') return;
 
     const timer = window.setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          if (phase === 'prep') {
-            void startRecording();
-            return question.recordSeconds;
-          } else {
-            stopRecording();
-            return 0;
-          }
-        }
-        return prev - 1;
-      });
+      setSecondsLeft((prev) => Math.max(0, prev - 1));
       if (phase === 'recording') {
         setRecordElapsed((e) => e + 1);
       }
     }, 1000);
 
     return () => window.clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, question.id]);
+
+  // Trigger phase transitions cleanly when countdown reaches 0
+  useEffect(() => {
+    if (secondsLeft !== 0) return;
+    if (phase === 'prep') {
+      void startRecording();
+    } else if (phase === 'recording') {
+      stopRecording();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, secondsLeft]);
 
   const startVolumeMeter = (stream: MediaStream) => {
     try {
@@ -185,17 +193,28 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
     if (question.kind !== 'repeat_sentence') return;
     if (mode === 'exam' && audioPlayedCount >= 1) return;
 
+    promptStartedRef.current = false;
     setPhase('loading_prompt');
-    setAudioPlayedCount((c) => c + 1);
     cancelTtsRef.current = speakPrompt(question.audioText, {
       rate: 0.94,
       onLoading: () => setPhase('loading_prompt'),
-      onStart: () => setPhase('playing_prompt'),
+      onStart: () => {
+        promptStartedRef.current = true;
+        setAudioPlayedCount((c) => c + 1);
+        setPhase('playing_prompt');
+      },
       onEnd: () => {
+        if (abortedRef.current) return;
         setSecondsLeft(question.prepSeconds);
         setPhase('prep');
       },
       onError: () => {
+        if (abortedRef.current) return;
+        if (!promptStartedRef.current) {
+          // Do not burn 1/1 play count if audio failed before starting
+          setPhase('idle');
+          return;
+        }
         setSecondsLeft(question.prepSeconds);
         setPhase('prep');
       },
@@ -207,17 +226,78 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
     setPhase('prep');
   };
 
+  const launchSpeechRecognitionSession = () => {
+    const RecCtor = getSpeechRecognitionCtor();
+    if (!RecCtor || !isRecordingActiveRef.current) return;
+
+    const rec = new RecCtor();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = 'en-IN';
+    let sessionLatest = '';
+
+    rec.onresult = (event) => {
+      let combined = '';
+      for (let i = 0; i < event.results.length; i++) {
+        combined += event.results[i][0].transcript + ' ';
+      }
+      sessionLatest = combined.trim();
+      const full = [accumulatedTranscriptRef.current, sessionLatest]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      finalTranscriptRef.current = full;
+      setLiveTranscript(full);
+    };
+
+    rec.onerror = () => {
+      // MediaRecorder continues recording audio cleanly
+    };
+
+    rec.onend = () => {
+      if (sessionLatest) {
+        accumulatedTranscriptRef.current = [
+          accumulatedTranscriptRef.current,
+          sessionLatest,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+      }
+      if (isRecordingActiveRef.current && !abortedRef.current) {
+        // Keep capturing if Chrome stopped recognition after a pause during 45s speaking
+        launchSpeechRecognitionSession();
+      }
+    };
+
+    recognitionRef.current = rec;
+    try {
+      rec.start();
+    } catch {
+      // ignore
+    }
+  };
+
   const startRecording = async () => {
+    if (isRecordingActiveRef.current) return;
+    abortedRef.current = false;
+    isRecordingActiveRef.current = true;
+
     let activeStream = mediaStream;
     if (!activeStream || activeStream.getAudioTracks().length === 0) {
       try {
         activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (abortedRef.current) {
+          activeStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         localStreamRef.current = activeStream;
       } catch {
         activeStream = null;
       }
     }
 
+    accumulatedTranscriptRef.current = '';
     finalTranscriptRef.current = '';
     setLiveTranscript('');
     setRecordElapsed(0);
@@ -237,6 +317,7 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
           if (e.data.size > 0) chunksRef.current.push(e.data);
         };
         recorder.onstop = () => {
+          if (abortedRef.current) return;
           const blob = new Blob(chunksRef.current, { type: 'audio/webm' });
           const audioUrl = URL.createObjectURL(blob);
           const elapsed = Math.max(
@@ -260,34 +341,12 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
       }
     }
 
-    const RecCtor = getSpeechRecognitionCtor();
-    if (RecCtor) {
-      const rec = new RecCtor();
-      rec.continuous = true;
-      rec.interimResults = true;
-      rec.lang = 'en-IN';
-      rec.onresult = (event) => {
-        let combined = '';
-        for (let i = 0; i < event.results.length; i++) {
-          combined += event.results[i][0].transcript + ' ';
-        }
-        const cleaned = combined.trim();
-        finalTranscriptRef.current = cleaned;
-        setLiveTranscript(cleaned);
-      };
-      rec.onerror = () => {
-        // Ignore transient recognition errors; MediaRecorder keeps recording audio
-      };
-      recognitionRef.current = rec;
-      try {
-        rec.start();
-      } catch {
-        // ignore
-      }
-    }
+    launchSpeechRecognitionSession();
   };
 
   const stopRecording = () => {
+    if (!isRecordingActiveRef.current) return;
+    isRecordingActiveRef.current = false;
     playCueTone('stop');
     if (animFrameRef.current) {
       cancelAnimationFrame(animFrameRef.current);
@@ -297,16 +356,17 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
 
     if (recognitionRef.current) {
       try {
+        recognitionRef.current.onend = null;
         recognitionRef.current.stop();
       } catch {
         // ignore
       }
+      recognitionRef.current = null;
     }
 
     if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
       mediaRecorderRef.current.stop();
     } else {
-      // No MediaRecorder active (mic unavailable): save transcript directly
       const elapsed = Math.max(
         1,
         Math.round((Date.now() - recordStartTimeRef.current) / 1000)
