@@ -27,18 +27,74 @@ const FILLER_WORDS = [
   'literally',
 ];
 
-function normalizeWord(w: string): string {
-  return w
-    .toLowerCase()
-    .replace(/[’']/g, '')
-    .replace(/[^a-z0-9]/g, '');
+const ONES = [
+  'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
+  'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen',
+];
+const TENS = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'];
+const ORDINALS: Record<string, string> = {
+  '1st': 'first', '2nd': 'second', '3rd': 'third', '4th': 'fourth', '5th': 'fifth',
+  '6th': 'sixth', '7th': 'seventh', '8th': 'eighth', '9th': 'ninth', '10th': 'tenth',
+  '11th': 'eleventh', '12th': 'twelfth', '13th': 'thirteenth', '14th': 'fourteenth',
+  '15th': 'fifteenth', '16th': 'sixteenth', '17th': 'seventeenth', '18th': 'eighteenth',
+  '19th': 'nineteenth', '20th': 'twentieth', '30th': 'thirtieth',
+};
+
+function numberToWords(num: number): string[] {
+  if (!Number.isFinite(num) || num < 0 || num >= 10000) return [String(num)];
+  if (num < 20) return [ONES[num]];
+  if (num < 100) {
+    const t = Math.floor(num / 10);
+    const o = num % 10;
+    return o === 0 ? [TENS[t]] : [TENS[t], ONES[o]];
+  }
+  if (num < 1000) {
+    const h = Math.floor(num / 100);
+    const rem = num % 100;
+    return rem === 0 ? [ONES[h], 'hundred'] : [ONES[h], 'hundred', ...numberToWords(rem)];
+  }
+  const th = Math.floor(num / 1000);
+  const rem = num % 1000;
+  return rem === 0 ? [ONES[th], 'thousand'] : [ONES[th], 'thousand', ...numberToWords(rem)];
+}
+
+function expandToken(raw: string): string[] {
+  const lower = raw.toLowerCase().replace(/[’']/g, '');
+  if (!lower) return [];
+
+  // Handle time like "5:00"
+  const timeMatch = lower.match(/^(\d{1,2}):00$/);
+  if (timeMatch) {
+    return [...numberToWords(Number(timeMatch[1])), 'oclock'];
+  }
+
+  // Handle percentages like "35%"
+  const expandedPercent = lower.replace(/%/g, ' percent ');
+
+  // Split hyphens and slashes into separate words
+  const parts = expandedPercent
+    .split(/[-/\s]+/)
+    .map((p) => p.replace(/[^a-z0-9]/g, ''))
+    .filter(Boolean);
+
+  const out: string[] = [];
+  for (const part of parts) {
+    if (ORDINALS[part]) {
+      out.push(ORDINALS[part]);
+    } else if (/^\d+$/.test(part)) {
+      out.push(...numberToWords(Number(part)));
+    } else {
+      out.push(part);
+    }
+  }
+  return out;
 }
 
 export function tokenizeText(text: string): string[] {
   return text
     .trim()
     .split(/\s+/)
-    .map(normalizeWord)
+    .flatMap(expandToken)
     .filter(Boolean);
 }
 
@@ -64,10 +120,17 @@ export function evaluateWordMatch(
   spokenTranscript: string
 ): { matchedWords: WordMatchResult[]; accuracyPercent: number } {
   const rawExpected = expectedText.trim().split(/\s+/).filter(Boolean);
-  const expectedNorm = rawExpected.map(normalizeWord);
+  const expectedTokenGroups = rawExpected.map(expandToken);
+  const expectedFlat: { wordIdx: number; token: string }[] = [];
+  expectedTokenGroups.forEach((tokens, wordIdx) => {
+    for (const token of tokens) {
+      expectedFlat.push({ wordIdx, token });
+    }
+  });
+
   const spokenNorm = tokenizeText(spokenTranscript);
 
-  if (expectedNorm.length === 0) {
+  if (expectedFlat.length === 0) {
     return { matchedWords: [], accuracyPercent: 0 };
   }
   if (spokenNorm.length === 0) {
@@ -77,8 +140,8 @@ export function evaluateWordMatch(
     };
   }
 
-  // Build LCS table
-  const m = expectedNorm.length;
+  // Build LCS table on flattened sub-tokens
+  const m = expectedFlat.length;
   const n = spokenNorm.length;
   const dp: number[][] = Array.from({ length: m + 1 }, () =>
     Array(n + 1).fill(0)
@@ -86,7 +149,7 @@ export function evaluateWordMatch(
 
   for (let i = 1; i <= m; i++) {
     for (let j = 1; j <= n; j++) {
-      if (expectedNorm[i - 1] === spokenNorm[j - 1]) {
+      if (expectedFlat[i - 1].token === spokenNorm[j - 1]) {
         dp[i][j] = dp[i - 1][j - 1] + 1;
       } else {
         dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
@@ -94,12 +157,12 @@ export function evaluateWordMatch(
     }
   }
 
-  const matchedFlags = new Array<boolean>(m).fill(false);
+  const flatMatched = new Array<boolean>(m).fill(false);
   let i = m;
   let j = n;
   while (i > 0 && j > 0) {
-    if (expectedNorm[i - 1] === spokenNorm[j - 1]) {
-      matchedFlags[i - 1] = true;
+    if (expectedFlat[i - 1].token === spokenNorm[j - 1]) {
+      flatMatched[i - 1] = true;
       i--;
       j--;
     } else if (dp[i - 1][j] >= dp[i][j - 1]) {
@@ -109,7 +172,19 @@ export function evaluateWordMatch(
     }
   }
 
-  const matchedCount = matchedFlags.filter(Boolean).length;
+  const wordTokenCounts = new Array<number>(rawExpected.length).fill(0);
+  const wordTokenHits = new Array<number>(rawExpected.length).fill(0);
+  expectedFlat.forEach((item, idx) => {
+    wordTokenCounts[item.wordIdx] += 1;
+    if (flatMatched[idx]) wordTokenHits[item.wordIdx] += 1;
+  });
+
+  const matchedFlags = rawExpected.map((_, idx) => {
+    const total = wordTokenCounts[idx];
+    return total > 0 && wordTokenHits[idx] === total;
+  });
+
+  const matchedCount = flatMatched.filter(Boolean).length;
   const accuracyPercent = Math.round((matchedCount / m) * 100);
 
   return {
@@ -297,6 +372,14 @@ export function generateAssessmentReport(params: {
       : 0;
   const proPassed = proResponses.filter((r) => (r.pronunciationAccuracy ?? 0) >= 65).length;
 
+  const proAttemptedAvg =
+    proAttempted > 0
+      ? Math.round(
+          proResponses.reduce((sum, r) => sum + (r.pronunciationAccuracy ?? 0), 0) /
+            proAttempted
+        )
+      : 0;
+
   const proReport: SectionReport = {
     sectionId: 'pronunciation',
     sectionName: ASSESSMENT_SECTIONS[0].shortName,
@@ -306,7 +389,8 @@ export function generateAssessmentReport(params: {
     correctOrPassed: proPassed,
     statusLabel: getStatusLabel(proAvgAcc),
     metrics: {
-      'Word Match Accuracy': `${proAvgAcc}%`,
+      'Overall Section Score': `${proAvgAcc}%`,
+      'Attempted Items Avg': `${proAttemptedAvg}%`,
       'Sentences Cleared (≥65%)': `${proPassed} / ${proQuestions.length}`,
       'Avg Pace': `${
         proAttempted > 0
@@ -346,6 +430,14 @@ export function generateAssessmentReport(params: {
       ? Math.round(spkResponses.reduce((s, r) => s + r.wpm, 0) / spkAttempted)
       : 0;
 
+  const spkAttemptedAvg =
+    spkAttempted > 0
+      ? Math.round(
+          spkResponses.reduce((sum, r) => sum + (r.fluencyScore ?? 0), 0) /
+            spkAttempted
+        )
+      : 0;
+
   const spkReport: SectionReport = {
     sectionId: 'speaking',
     sectionName: ASSESSMENT_SECTIONS[1].shortName,
@@ -355,7 +447,8 @@ export function generateAssessmentReport(params: {
     correctOrPassed: spkPassed,
     statusLabel: getStatusLabel(spkAvgFluency),
     metrics: {
-      'Fluency Score': `${spkAvgFluency}%`,
+      'Overall Section Score': `${spkAvgFluency}%`,
+      'Attempted Items Avg': `${spkAttemptedAvg}%`,
       'Average Pace': `${spkAvgWpm} WPM`,
       'Filler Words Detected': spkFillers,
     },
