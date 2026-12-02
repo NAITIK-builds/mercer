@@ -148,7 +148,23 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     }
   }, [currentQuestion]);
 
-  // Stop any playing listening audio when navigating away from listening section
+  // Stop any playing listening audio when navigating to a different clip or section
+  useEffect(() => {
+    if (
+      playingClipId &&
+      (!currentQuestion ||
+        currentQuestion.kind !== 'listening_mcq' ||
+        currentQuestion.clipId !== playingClipId)
+    ) {
+      if (cancelAudioRef.current) {
+        cancelAudioRef.current();
+        cancelAudioRef.current = null;
+      }
+      setPlayingClipId(null);
+      setLoadingClipId(null);
+    }
+  }, [currentQuestion, playingClipId]);
+
   useEffect(() => {
     return () => {
       if (cancelAudioRef.current) {
