@@ -94,6 +94,9 @@ export interface SpokenResponse {
   questionId: string;
   transcript: string;
   durationSeconds: number;
+  activeSpeakingSeconds?: number;
+  speechConfidence?: number;
+  lexicalDiversity?: number;
   audioUrl?: string;
   recordedAt: number;
   wordCount: number;
@@ -156,7 +159,7 @@ export interface AssessmentReport {
   candidate: CandidateProfile;
   durationUsedSeconds: number;
   overallScore: number;
-  cefrLevel: 'A2' | 'B1' | 'B1+' | 'B2' | 'C1' | 'C2';
+  cefrLevel: 'A1' | 'A2' | 'B1' | 'B1+' | 'B2' | 'C1' | 'C2';
   gseScore: number;
   cognizantVerdict: {
     status:
