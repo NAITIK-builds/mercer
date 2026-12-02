@@ -29,7 +29,12 @@ import {
   SpokenResponse,
 } from '../types/assessment';
 import { generateAssessmentReport } from '../utils/scoringEngine';
-import { formatMmSs, speakPrompt } from '../utils/speechHelpers';
+import {
+  formatMmSs,
+  pickVoiceForSpeaker,
+  preloadPrompt,
+  speakPrompt,
+} from '../utils/speechHelpers';
 import { AudioRecorderPanel } from './AudioRecorderPanel';
 import { BrandHeader } from './BrandHeader';
 
@@ -97,9 +102,16 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     }
   }, [mediaStream]);
 
-  // Mark current question as visited
+  // Mark current question as visited & pre-warm listening clip audio
   useEffect(() => {
     if (!currentQuestion) return;
+    if (currentQuestion.kind === 'listening_mcq') {
+      preloadPrompt(
+        currentQuestion.clipText,
+        pickVoiceForSpeaker(currentQuestion.clipSpeakerLabel),
+        0.95
+      );
+    }
     setVisitedIds((prev) => (prev[currentQuestion.id] ? prev : { ...prev, [currentQuestion.id]: true }));
     if (currentQuestion.kind === 'grammar_mcq' || currentQuestion.kind === 'listening_mcq') {
       setMcqResponses((prev) => {
@@ -312,7 +324,11 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     }));
   };
 
-  const handlePlayListeningClip = (clipId: string, clipText: string) => {
+  const handlePlayListeningClip = (
+    clipId: string,
+    clipText: string,
+    speakerLabel?: string
+  ) => {
     const count = clipPlayedCounts[clipId] ?? 0;
     if (candidate.mode === 'exam' && count >= 1) return;
 
@@ -322,6 +338,7 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
 
     cancelAudioRef.current = speakPrompt(clipText, {
       rate: 0.95,
+      voice: pickVoiceForSpeaker(speakerLabel),
       onEnd: () => setPlayingClipId(null),
       onError: () => setPlayingClipId(null),
     });
@@ -730,7 +747,11 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
                         className={`btn ${isPlayingThis ? 'btn-amber' : 'btn-primary'}`}
                         disabled={lockedOut || isPlayingThis}
                         onClick={() =>
-                          handlePlayListeningClip(currentQuestion.clipId, currentQuestion.clipText)
+                          handlePlayListeningClip(
+                            currentQuestion.clipId,
+                            currentQuestion.clipText,
+                            currentQuestion.clipSpeakerLabel
+                          )
                         }
                       >
                         {isPlayingThis ? (
