@@ -20,6 +20,7 @@ import {
   formatMmSs,
   getSpeechRecognitionCtor,
   playCueTone,
+  preloadPrompt,
   speakPrompt,
   SpeechRecognitionLike,
 } from '../utils/speechHelpers';
@@ -67,6 +68,9 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
   // Reset state whenever question changes
   useEffect(() => {
     cleanupActiveCapture();
+    if (question.kind === 'repeat_sentence') {
+      preloadPrompt(question.audioText, undefined, 0.94);
+    }
     if (existingResponse) {
       setPhase('done');
     } else if (
