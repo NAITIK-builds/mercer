@@ -196,34 +196,67 @@ export function evaluateWordMatch(
   };
 }
 
+const DISCOURSE_MARKERS = [
+  'because', 'therefore', 'however', 'although', 'though', 'since', 'while',
+  'first', 'firstly', 'second', 'secondly', 'finally', 'overall', 'moreover',
+  'additionally', 'example', 'instance', 'instead', 'consequently', 'result',
+  'initially', 'afterward', 'meanwhile', 'eventually',
+];
+
+function stemPrefixMatch(word: string, keyword: string): boolean {
+  const w = word.toLowerCase();
+  const k = keyword.toLowerCase();
+  if (w === k) return true;
+  if (k.length >= 4 && w.startsWith(k.slice(0, Math.max(4, k.length - 1)))) return true;
+  return false;
+}
+
 /**
- * Scores a single spoken response based on its question type.
+ * Scores a single spoken response using real acoustic/linguistic telemetry:
+ * word-level LCS accuracy, active speaking rate (WPM), ASR confidence,
+ * filler-word density, lexical diversity, and discourse connectors.
  */
 export function scoreSpokenResponse(
   question: AssessmentQuestion,
   transcript: string,
   durationSeconds: number,
   audioUrl?: string,
-  audioPlayedCount?: number
+  audioPlayedCount?: number,
+  telemetry?: {
+    activeSpeakingSeconds?: number;
+    speechConfidence?: number;
+  }
 ): SpokenResponse {
   const words = tokenizeText(transcript);
   const wordCount = words.length;
-  const safeDuration = Math.max(durationSeconds, 1);
-  const wpm = Math.round((wordCount / safeDuration) * 60);
+  const safeTotalDuration = Math.max(durationSeconds, 1);
+  const activeSec = Math.max(
+    1,
+    Math.min(safeTotalDuration, telemetry?.activeSpeakingSeconds ?? safeTotalDuration)
+  );
+  const wpm = wordCount > 0 ? Math.round((wordCount / activeSec) * 60) : 0;
   const fillerCount = countFillers(transcript);
+  const uniqueRatio =
+    wordCount > 0 ? Math.round((new Set(words).size / wordCount) * 100) : 0;
+  const asrConfidence =
+    typeof telemetry?.speechConfidence === 'number' && telemetry.speechConfidence > 0
+      ? Math.round(telemetry.speechConfidence)
+      : undefined;
 
-  // Ideal conversational/read pace: 110–155 WPM
+  // Ideal spoken/read rate: 110–160 WPM
   let paceScore = 0;
   if (wordCount === 0) {
     paceScore = 0;
   } else if (wpm >= 105 && wpm <= 165) {
     paceScore = 100;
-  } else if (wpm >= 80 && wpm < 105) {
-    paceScore = 78;
-  } else if (wpm > 165 && wpm <= 195) {
+  } else if (wpm >= 85 && wpm < 105) {
     paceScore = 82;
+  } else if (wpm > 165 && wpm <= 195) {
+    paceScore = 84;
+  } else if (wpm >= 65 && wpm < 85) {
+    paceScore = 64;
   } else {
-    paceScore = 58;
+    paceScore = 48;
   }
 
   const fillerPenalty = Math.min(fillerCount * 7, 35);
@@ -234,23 +267,36 @@ export function scoreSpokenResponse(
       q.promptText,
       transcript
     );
-    // If browser speech recognition wasn't active but candidate recorded audio, avoid 0 if audioUrl exists?
-    // Keep objective transcript scoring, and note mic capture status in UI.
-    const fluencyScore = Math.max(
-      0,
-      Math.min(100, Math.round(accuracyPercent * 0.65 + paceScore * 0.35 - fillerPenalty))
-    );
+    const pronunciationAccuracy =
+      wordCount === 0
+        ? 0
+        : asrConfidence !== undefined
+          ? Math.round(accuracyPercent * 0.82 + asrConfidence * 0.18)
+          : accuracyPercent;
+    const fluencyScore =
+      wordCount === 0
+        ? 0
+        : Math.max(
+            0,
+            Math.min(
+              100,
+              Math.round(accuracyPercent * 0.65 + paceScore * 0.35 - fillerPenalty)
+            )
+          );
     return {
       questionId: question.id,
       transcript,
-      durationSeconds,
+      durationSeconds: safeTotalDuration,
+      activeSpeakingSeconds: activeSec,
+      speechConfidence: asrConfidence,
+      lexicalDiversity: uniqueRatio,
       audioUrl,
       recordedAt: Date.now(),
       wordCount,
       wpm,
       fillerCount,
       matchedWords,
-      pronunciationAccuracy: accuracyPercent,
+      pronunciationAccuracy,
       fluencyScore,
       audioPlayedCount,
     };
@@ -262,52 +308,111 @@ export function scoreSpokenResponse(
       q.audioText,
       transcript
     );
-    const fluencyScore = Math.max(
-      0,
-      Math.min(100, Math.round(accuracyPercent * 0.7 + paceScore * 0.3 - fillerPenalty))
-    );
+    const pronunciationAccuracy =
+      wordCount === 0
+        ? 0
+        : asrConfidence !== undefined
+          ? Math.round(accuracyPercent * 0.82 + asrConfidence * 0.18)
+          : accuracyPercent;
+    const fluencyScore =
+      wordCount === 0
+        ? 0
+        : Math.max(
+            0,
+            Math.min(
+              100,
+              Math.round(accuracyPercent * 0.72 + paceScore * 0.28 - fillerPenalty)
+            )
+          );
     return {
       questionId: question.id,
       transcript,
-      durationSeconds,
+      durationSeconds: safeTotalDuration,
+      activeSpeakingSeconds: activeSec,
+      speechConfidence: asrConfidence,
+      lexicalDiversity: uniqueRatio,
       audioUrl,
       recordedAt: Date.now(),
       wordCount,
       wpm,
       fillerCount,
       matchedWords,
-      pronunciationAccuracy: accuracyPercent,
+      pronunciationAccuracy,
       fluencyScore,
       audioPlayedCount,
     };
   }
 
-  // Open speaking
+  // Open speaking — purely grounded in captured linguistic features
   const q = question as OpenSpeakingQuestion;
-  const lowerWords = new Set(words);
   const keywordHits = q.expectedKeywords.filter((k) =>
-    lowerWords.has(k.toLowerCase())
+    words.some((w) => stemPrefixMatch(w, k))
   ).length;
   const keywordScore = Math.min(100, Math.round((keywordHits / 3) * 100));
+  const discourseHits = DISCOURSE_MARKERS.filter((m) => words.includes(m)).length;
+  const structureScore = Math.min(100, Math.round((discourseHits / 3) * 100));
+  const diversityScore =
+    wordCount >= 10 ? Math.min(100, Math.round((uniqueRatio / 72) * 100)) : 30;
   const lengthScore =
-    wordCount >= 45 ? 100 : wordCount >= 25 ? 80 : wordCount >= 12 ? 55 : wordCount > 0 ? 30 : 0;
+    wordCount >= 45
+      ? 100
+      : wordCount >= 30
+        ? 84
+        : wordCount >= 18
+          ? 65
+          : wordCount >= 8
+            ? 42
+            : wordCount > 0
+              ? 22
+              : 0;
 
-  const contentScore = Math.round(lengthScore * 0.7 + keywordScore * 0.3);
-  const fluencyScore = Math.max(
-    0,
-    Math.min(100, Math.round(paceScore * 0.45 + lengthScore * 0.4 + keywordScore * 0.15 - fillerPenalty))
-  );
+  const contentScore =
+    wordCount === 0
+      ? 0
+      : Math.round(
+          lengthScore * 0.45 +
+            keywordScore * 0.3 +
+            structureScore * 0.15 +
+            diversityScore * 0.1
+        );
+
+  const fluencyScore =
+    wordCount === 0
+      ? 0
+      : Math.max(
+          0,
+          Math.min(
+            100,
+            Math.round(
+              paceScore * 0.42 +
+                lengthScore * 0.33 +
+                structureScore * 0.15 +
+                diversityScore * 0.1 -
+                fillerPenalty
+            )
+          )
+        );
+
+  const pronunciationAccuracy =
+    wordCount === 0
+      ? 0
+      : asrConfidence !== undefined
+        ? Math.max(0, Math.min(100, Math.round(asrConfidence - fillerPenalty * 0.25)))
+        : Math.max(0, Math.min(100, Math.round(fluencyScore * 0.5 + diversityScore * 0.5)));
 
   return {
     questionId: question.id,
     transcript,
-    durationSeconds,
+    durationSeconds: safeTotalDuration,
+    activeSpeakingSeconds: activeSec,
+    speechConfidence: asrConfidence,
+    lexicalDiversity: uniqueRatio,
     audioUrl,
     recordedAt: Date.now(),
     wordCount,
     wpm,
     fillerCount,
-    pronunciationAccuracy: wordCount > 0 ? Math.max(60, Math.min(96, 84 - fillerPenalty / 2)) : 0,
+    pronunciationAccuracy,
     fluencyScore,
     contentScore,
     audioPlayedCount,
@@ -324,17 +429,18 @@ function getStatusLabel(
 }
 
 function mapScoreToCefrAndGse(overallScore: number): {
-  cefrLevel: 'A2' | 'B1' | 'B1+' | 'B2' | 'C1' | 'C2';
+  cefrLevel: 'A1' | 'A2' | 'B1' | 'B1+' | 'B2' | 'C1' | 'C2';
   gseScore: number;
 } {
-  // GSE runs 10-90; Cognizant GenC target ~55-58 (B1/B1+), Elevate ~65+ (B2)
-  const gseScore = Math.max(25, Math.min(88, Math.round(32 + overallScore * 0.54)));
-  let cefrLevel: 'A2' | 'B1' | 'B1+' | 'B2' | 'C1' | 'C2' = 'A2';
+  // Pearson Global Scale of English (10–90) aligned directly with 0–100% performance
+  const gseScore = Math.max(10, Math.min(90, Math.round(10 + overallScore * 0.8)));
+  let cefrLevel: 'A1' | 'A2' | 'B1' | 'B1+' | 'B2' | 'C1' | 'C2' = 'A1';
   if (gseScore >= 85) cefrLevel = 'C2';
   else if (gseScore >= 76) cefrLevel = 'C1';
   else if (gseScore >= 59) cefrLevel = 'B2';
   else if (gseScore >= 51) cefrLevel = 'B1+';
   else if (gseScore >= 43) cefrLevel = 'B1';
+  else if (gseScore >= 30) cefrLevel = 'A2';
   return { cefrLevel, gseScore };
 }
 
