@@ -89,6 +89,9 @@ export const AudioRecorderPanel = React.forwardRef<
   const audioStopResolverRef = useRef<((url?: string) => void) | null>(null);
   const speechEndResolverRef = useRef<(() => void) | null>(null);
   const activeStopPromiseRef = useRef<Promise<SpokenResponse | null> | null>(null);
+  const firstSpeechAtRef = useRef<number | null>(null);
+  const lastSpeechAtRef = useRef<number | null>(null);
+  const confidenceSamplesRef = useRef<number[]>([]);
 
   useImperativeHandle(ref, () => ({
     flushActiveRecording: async () => {
@@ -260,9 +263,17 @@ export const AudioRecorderPanel = React.forwardRef<
     let sessionLatest = '';
 
     rec.onresult = (event) => {
+      const now = Date.now();
+      if (!firstSpeechAtRef.current) firstSpeechAtRef.current = now;
+      lastSpeechAtRef.current = now;
+
       let combined = '';
       for (let i = 0; i < event.results.length; i++) {
-        combined += event.results[i][0].transcript + ' ';
+        const result = event.results[i];
+        combined += result[0].transcript + ' ';
+        if (result.isFinal && typeof result[0].confidence === 'number' && result[0].confidence > 0) {
+          confidenceSamplesRef.current.push(result[0].confidence * 100);
+        }
       }
       sessionLatest = combined.trim();
       const full = [accumulatedTranscriptRef.current, sessionLatest]
@@ -329,6 +340,9 @@ export const AudioRecorderPanel = React.forwardRef<
 
     accumulatedTranscriptRef.current = '';
     finalTranscriptRef.current = '';
+    firstSpeechAtRef.current = null;
+    lastSpeechAtRef.current = null;
+    confidenceSamplesRef.current = [];
     setLiveTranscript('');
     setRecordElapsed(0);
     setSecondsLeft(question.recordSeconds);
@@ -440,13 +454,29 @@ export const AudioRecorderPanel = React.forwardRef<
         1,
         Math.round((Date.now() - recordStartTimeRef.current) / 1000)
       );
+      const activeSpeakingSeconds =
+        firstSpeechAtRef.current && lastSpeechAtRef.current
+          ? Math.max(
+              1,
+              Math.round((lastSpeechAtRef.current - firstSpeechAtRef.current) / 1000) + 1
+            )
+          : elapsed;
+      const avgConfidence =
+        confidenceSamplesRef.current.length > 0
+          ? confidenceSamplesRef.current.reduce((a, b) => a + b, 0) /
+            confidenceSamplesRef.current.length
+          : undefined;
       const transcript = finalTranscriptRef.current.trim();
       const scored = scoreSpokenResponse(
         question,
         transcript,
         elapsed,
         audioUrl,
-        audioPlayedCount
+        audioPlayedCount,
+        {
+          activeSpeakingSeconds,
+          speechConfidence: avgConfidence,
+        }
       );
       onSaveResponse(scored);
       setPhase('done');
