@@ -87,6 +87,21 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
   const cancelAudioRef = useRef<(() => void) | null>(null);
   const startTimeRef = useRef<number>(Date.now());
   const submittedRef = useRef(false);
+  const clipStartedRef = useRef(false);
+
+  // Latest-state refs so auto-submit timer never captures stale responses
+  const spokenRef = useRef(spokenResponses);
+  const mcqRef = useRef(mcqResponses);
+  const proctoringRef = useRef(proctoringEvents);
+  useEffect(() => {
+    spokenRef.current = spokenResponses;
+  }, [spokenResponses]);
+  useEffect(() => {
+    mcqRef.current = mcqResponses;
+  }, [mcqResponses]);
+  useEffect(() => {
+    proctoringRef.current = proctoringEvents;
+  }, [proctoringEvents]);
 
   const activeSection = ASSESSMENT_SECTIONS[activeSectionIdx];
 
@@ -141,36 +156,36 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     };
   }, [activeSectionIdx]);
 
-  // Global + Section countdown timers
+  // Pure global + section countdown timers (React StrictMode safe)
   useEffect(() => {
+    if (isGeneratingReport) return;
     const timer = window.setInterval(() => {
-      setTotalSecondsLeft((prev) => {
-        if (prev <= 1) {
-          submitFinalAssessment();
-          return 0;
-        }
-        return prev - 1;
-      });
-
-      setSectionSecondsLeft((prev) => {
-        if (prev <= 1) {
-          if (activeSectionIdx < ASSESSMENT_SECTIONS.length - 1) {
-            const nextIdx = activeSectionIdx + 1;
-            setActiveSectionIdx(nextIdx);
-            setQuestionIdxInSection(0);
-            return ASSESSMENT_SECTIONS[nextIdx].durationSeconds;
-          } else {
-            submitFinalAssessment();
-            return 0;
-          }
-        }
-        return prev - 1;
-      });
+      setTotalSecondsLeft((prev) => Math.max(0, prev - 1));
+      setSectionSecondsLeft((prev) => Math.max(0, prev - 1));
     }, 1000);
 
     return () => window.clearInterval(timer);
+  }, [isGeneratingReport]);
+
+  // Handle global or section timer expiry cleanly outside state updaters
+  useEffect(() => {
+    if (submittedRef.current) return;
+    if (totalSecondsLeft === 0) {
+      submitFinalAssessment();
+      return;
+    }
+    if (sectionSecondsLeft === 0) {
+      if (activeSectionIdx < ASSESSMENT_SECTIONS.length - 1) {
+        const nextIdx = activeSectionIdx + 1;
+        setActiveSectionIdx(nextIdx);
+        setQuestionIdxInSection(0);
+        setSectionSecondsLeft(ASSESSMENT_SECTIONS[nextIdx].durationSeconds);
+      } else {
+        submitFinalAssessment();
+      }
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSectionIdx]);
+  }, [totalSecondsLeft, sectionSecondsLeft, activeSectionIdx]);
 
   // Proctoring Guard: Block F5/Ctrl+R and monitor tab switch
   useEffect(() => {
@@ -238,9 +253,9 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
       candidate,
       questions,
       durationUsedSeconds: elapsed,
-      spokenResponses,
-      mcqResponses,
-      proctoringEvents,
+      spokenResponses: spokenRef.current,
+      mcqResponses: mcqRef.current,
+      proctoringEvents: proctoringRef.current,
     });
     window.setTimeout(() => {
       onFinishAssessment(report);
@@ -339,9 +354,9 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     if (candidate.mode === 'exam' && count >= 1) return;
 
     if (cancelAudioRef.current) cancelAudioRef.current();
+    clipStartedRef.current = false;
     setLoadingClipId(clipId);
     setPlayingClipId(null);
-    setClipPlayedCounts((prev) => ({ ...prev, [clipId]: count + 1 }));
 
     cancelAudioRef.current = speakPrompt(clipText, {
       rate: 0.95,
@@ -351,6 +366,8 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
         setPlayingClipId(null);
       },
       onStart: () => {
+        clipStartedRef.current = true;
+        setClipPlayedCounts((prev) => ({ ...prev, [clipId]: (prev[clipId] ?? 0) + 1 }));
         setLoadingClipId(null);
         setPlayingClipId(clipId);
       },
@@ -361,6 +378,9 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
       onError: () => {
         setLoadingClipId(null);
         setPlayingClipId(null);
+        if (!clipStartedRef.current) {
+          setProctoringBanner('Audio playback could not start — please check your sound device and click Play again.');
+        }
       },
     });
   };
