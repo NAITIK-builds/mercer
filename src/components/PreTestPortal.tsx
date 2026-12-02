@@ -74,12 +74,41 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
   const animFrameRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const cancelVoiceTestRef = useRef<(() => void) | null>(null);
+  const micSampleTimerRef = useRef<number | null>(null);
+  const micSampleRecorderRef = useRef<MediaRecorder | null>(null);
+  const micSampleRecRef = useRef<SpeechRecognitionLike | null>(null);
+  const unmountedRef = useRef(false);
 
   const speechApiAvailable = Boolean(getSpeechRecognitionCtor());
 
+  const stopSampleMicTest = () => {
+    if (micSampleTimerRef.current) {
+      window.clearTimeout(micSampleTimerRef.current);
+      micSampleTimerRef.current = null;
+    }
+    if (micSampleRecorderRef.current && micSampleRecorderRef.current.state === 'recording') {
+      try {
+        micSampleRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (micSampleRecRef.current) {
+      try {
+        micSampleRecRef.current.stop();
+      } catch {
+        // ignore
+      }
+      micSampleRecRef.current = null;
+    }
+  };
+
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
       if (cancelVoiceTestRef.current) cancelVoiceTestRef.current();
+      stopSampleMicTest();
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
         audioCtxRef.current.close().catch(() => {});
@@ -156,17 +185,20 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
 
   const runSampleMicCheck = () => {
     if (!streamRef.current) return;
+    stopSampleMicTest();
     setIsTestingMic(true);
     setSampleTranscript('');
     setSamplePlaybackUrl(null);
 
     const audioStream = new MediaStream(streamRef.current.getAudioTracks());
     const recorder = new MediaRecorder(audioStream);
+    micSampleRecorderRef.current = recorder;
     const chunks: BlobPart[] = [];
     recorder.ondataavailable = (e) => {
       if (e.data.size > 0) chunks.push(e.data);
     };
     recorder.onstop = () => {
+      if (unmountedRef.current) return;
       const blob = new Blob(chunks, { type: 'audio/webm' });
       const url = URL.createObjectURL(blob);
       setSamplePlaybackUrl(url);
@@ -182,12 +214,14 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
       rec.interimResults = true;
       rec.lang = 'en-IN';
       rec.onresult = (evt) => {
+        if (unmountedRef.current) return;
         let txt = '';
         for (let i = 0; i < evt.results.length; i++) {
           txt += evt.results[i][0].transcript + ' ';
         }
         setSampleTranscript(txt.trim());
       };
+      micSampleRecRef.current = rec;
       try {
         rec.start();
       } catch {
@@ -196,7 +230,7 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
     }
 
     recorder.start();
-    setTimeout(() => {
+    micSampleTimerRef.current = window.setTimeout(() => {
       if (recorder.state === 'recording') recorder.stop();
       if (rec) {
         try {
@@ -209,6 +243,8 @@ export const PreTestPortal: React.FC<PreTestPortalProps> = ({
   };
 
   const handleLaunch = () => {
+    if (cancelVoiceTestRef.current) cancelVoiceTestRef.current();
+    stopSampleMicTest();
     if (mode === 'exam' && document.documentElement.requestFullscreen) {
       document.documentElement.requestFullscreen().catch(() => {});
     }
