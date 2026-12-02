@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Loader2,
   Lock,
   Mic,
   Play,
@@ -40,9 +41,9 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
   existingResponse,
   onSaveResponse,
 }) => {
-  const [phase, setPhase] = useState<'idle' | 'playing_prompt' | 'prep' | 'recording' | 'done'>(
-    existingResponse ? 'done' : 'idle'
-  );
+  const [phase, setPhase] = useState<
+    'idle' | 'loading_prompt' | 'playing_prompt' | 'prep' | 'recording' | 'done'
+  >(existingResponse ? 'done' : 'idle');
   const [secondsLeft, setSecondsLeft] = useState(question.prepSeconds);
   const [audioPlayedCount, setAudioPlayedCount] = useState(
     existingResponse?.audioPlayedCount ?? 0
@@ -69,7 +70,7 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
   useEffect(() => {
     cleanupActiveCapture();
     if (question.kind === 'repeat_sentence') {
-      preloadPrompt(question.audioText, undefined, 0.94);
+      void preloadPrompt(question.audioText, undefined, 0.94);
     }
     if (existingResponse) {
       setPhase('done');
@@ -184,10 +185,12 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
     if (question.kind !== 'repeat_sentence') return;
     if (mode === 'exam' && audioPlayedCount >= 1) return;
 
-    setPhase('playing_prompt');
+    setPhase('loading_prompt');
     setAudioPlayedCount((c) => c + 1);
     cancelTtsRef.current = speakPrompt(question.audioText, {
       rate: 0.94,
+      onLoading: () => setPhase('loading_prompt'),
+      onStart: () => setPhase('playing_prompt'),
       onEnd: () => {
         setSecondsLeft(question.prepSeconds);
         setPhase('prep');
@@ -402,21 +405,32 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
             </div>
 
             <button
-              className={`btn ${phase === 'playing_prompt' ? 'btn-amber' : 'btn-primary'}`}
+              className={`btn ${phase === 'playing_prompt' || phase === 'loading_prompt' ? 'btn-amber' : 'btn-primary'}`}
               disabled={
+                phase === 'loading_prompt' ||
                 phase === 'playing_prompt' ||
                 phase === 'recording' ||
                 (mode === 'exam' && audioPlayedCount >= 1)
               }
               onClick={handlePlayRepeatPrompt}
             >
-              {mode === 'exam' && audioPlayedCount >= 1 ? (
+              {mode === 'exam' && audioPlayedCount >= 1 && phase !== 'loading_prompt' && phase !== 'playing_prompt' ? (
                 <>
                   <Lock size={15} /> Played (1/1)
                 </>
+              ) : phase === 'loading_prompt' ? (
+                <>
+                  <Loader2 size={15} className="spin" /> Loading Audio...
+                </>
               ) : phase === 'playing_prompt' ? (
                 <>
-                  <Volume2 size={15} /> Playing Audio...
+                  <span className="eq-bars" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  Playing Audio...
                 </>
               ) : (
                 <>
@@ -498,8 +512,14 @@ export const AudioRecorderPanel: React.FC<AudioRecorderPanelProps> = ({
               </>
             )}
 
+            {phase === 'loading_prompt' && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#1248a8', fontWeight: 600, fontSize: '14px' }}>
+                <Loader2 size={17} className="spin" /> Preparing neural audio prompt...
+              </div>
+            )}
+
             {phase === 'playing_prompt' && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#b45309', fontWeight: 600, fontSize: '14px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '9px', color: '#b45309', fontWeight: 600, fontSize: '14px' }}>
                 <Volume2 size={18} /> Listen carefully — recording starts right after playback...
               </div>
             )}
